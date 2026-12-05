@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DemonicScans Olympus Monster Farm
 // @namespace    https://demonicscans.org/
-// @version      2.2.0
+// @version      2.2.1
 // @description  Draggable mobile/desktop menu for automated Olympus regular monster fights with cross-device sync and remote control
 // @author       Sandeep1042
 // @match        https://demonicscans.org/*
@@ -850,9 +850,11 @@
     // Cross-Device Cloud Sync (GitHub Gist) & Multi-Tab Coordinator
     // =========================================================================
     const GIST_SYNC_FILENAME = 'ds-olympus-sync.json';
-    const CLOUD_ACTIVE_POLL_MS = 6000;
-    const CLOUD_IDLE_POLL_MS = 10000;
-    const CLOUD_LEASE_STALE_MS = 90000;
+    const CLOUD_ACTIVE_POLL_MS = 12000;
+    const CLOUD_IDLE_POLL_MS = 25000;
+    const CLOUD_HEARTBEAT_GAP_MS = 60000;
+    const CLOUD_MIN_WRITE_GAP_MS = 30000;
+    const CLOUD_LEASE_STALE_MS = 180000;
     const TAB_POLLER_TTL_MS = 12000;
     const TAB_FARM_TTL_MS = 12000;
 
@@ -877,6 +879,11 @@
         const raw = loadJSON(CLOUD_META_KEY, {});
         return {
             lastSyncAt: Number(raw.lastSyncAt) || 0,
+            lastWriteAt: Number(raw.lastWriteAt) || 0,
+            rateLimitUntil: Number(raw.rateLimitUntil) || 0,
+            backoffStreak: Number(raw.backoffStreak) || 0,
+            etag: String(raw.etag || ''),
+            lastRemoteDoc: raw.lastRemoteDoc && typeof raw.lastRemoteDoc === 'object' ? raw.lastRemoteDoc : null,
             lastError: String(raw.lastError || ''),
             lastHandledSeq: Number(raw.lastHandledSeq) || 0,
             selectedRemoteId: String(raw.selectedRemoteId || ''),
@@ -1053,7 +1060,18 @@
         }
     });
 
-    function cloudHttp({ method = 'GET', url, token, body = null }) {
+    function parseRawHeaders(raw) {
+        const out = {};
+        String(raw || '').split(/\r?\n/).forEach(line => {
+            const idx = line.indexOf(':');
+            if (idx > 0) {
+                out[line.slice(0, idx).trim().toLowerCase()] = line.slice(idx + 1).trim();
+            }
+        });
+        return out;
+    }
+
+    function cloudHttp({ method = 'GET', url, token, body = null, headers: extraHeaders = null }) {
         return new Promise((resolve, reject) => {
             const gmReq = typeof GM_xmlhttpRequest === 'function'
                 ? GM_xmlhttpRequest
@@ -1065,7 +1083,8 @@
             const headers = {
                 Accept: 'application/vnd.github+json',
                 Authorization: `Bearer ${token}`,
-                'X-GitHub-Api-Version': '2022-11-28'
+                'X-GitHub-Api-Version': '2022-11-28',
+                ...(extraHeaders || {})
             };
             if (body !== null) headers['Content-Type'] = 'application/json';
             gmReq({
@@ -1077,12 +1096,43 @@
                 onload: res => {
                     let json = null;
                     try { json = res.responseText ? JSON.parse(res.responseText) : null; } catch { /* ignore */ }
-                    resolve({ status: res.status, text: res.responseText || '', json });
+                    resolve({
+                        status: res.status,
+                        text: res.responseText || '',
+                        json,
+                        headers: parseRawHeaders(res.responseHeaders)
+                    });
                 },
                 onerror: () => reject(new Error('Network error reaching api.github.com')),
                 ontimeout: () => reject(new Error('GitHub API request timed out'))
             });
         });
+    }
+
+    function applyRateLimitBackoff(res, prefix) {
+        const msg = (res && res.json && res.json.message) ? res.json.message : `HTTP ${res ? res.status : 0}`;
+        const hdrs = (res && res.headers) || {};
+        const isRl = res && (res.status === 403 || res.status === 429)
+            && (/rate limit|secondary|abuse|too many/i.test(msg) || hdrs['x-ratelimit-remaining'] === '0' || hdrs['retry-after'] != null);
+        if (!isRl) return new Error(`${prefix} (${msg})`);
+
+        let waitMs = 0;
+        if (hdrs['retry-after']) {
+            const sec = parseInt(hdrs['retry-after'], 10);
+            if (Number.isFinite(sec) && sec > 0) waitMs = sec * 1000;
+        }
+        if (!waitMs && hdrs['x-ratelimit-reset'] && hdrs['x-ratelimit-remaining'] === '0') {
+            const resetSec = parseInt(hdrs['x-ratelimit-reset'], 10);
+            if (Number.isFinite(resetSec) && resetSec > 0) waitMs = (resetSec * 1000) - Date.now() + 2000;
+        }
+        const streak = (cloudMeta.backoffStreak || 0) + 1;
+        cloudMeta.backoffStreak = streak;
+        if (!(waitMs > 0)) {
+            waitMs = Math.min(300000, 60000 * Math.pow(2, Math.min(2, streak - 1)));
+        }
+        waitMs = Math.min(15 * 60000, Math.max(5000, waitMs));
+        cloudMeta.rateLimitUntil = Date.now() + waitMs;
+        return new Error(`Rate limited — waiting ${Math.ceil(waitMs / 1000)}s`);
     }
 
     function maxNumMap(a = {}, b = {}) {
@@ -1405,24 +1455,46 @@
         return next;
     }
 
-    function syncCloud({ pushLocal = false, mutator = null } = {}) {
+    function syncCloud({ pushLocal = false, mutator = null, immediate = false } = {}) {
         if (!isCloudConfigured()) return Promise.resolve({ ok: false, skipped: true });
         return enqueueCloud(async () => {
             try {
+                const now = Date.now();
+                if (!immediate && cloudMeta.rateLimitUntil > now) {
+                    const leftSec = Math.max(1, Math.ceil((cloudMeta.rateLimitUntil - now) / 1000));
+                    cloudMeta.lastError = `Rate limit pause (${leftSec}s left)`;
+                    saveCloudMeta();
+                    if (typeof paint === 'function') paint();
+                    return { ok: false, rateLimited: true, error: cloudMeta.lastError };
+                }
+
+                const getHeaders = {};
+                if (cloudMeta.etag && !immediate) getHeaders['If-None-Match'] = cloudMeta.etag;
+
                 const res = await cloudHttp({
                     method: 'GET',
                     url: `https://api.github.com/gists/${encodeURIComponent(cloudCfg.gistId)}`,
-                    token: cloudCfg.token
+                    token: cloudCfg.token,
+                    headers: getHeaders
                 });
-                if (res.status < 200 || res.status >= 300 || !res.json) {
-                    const msg = res.json && res.json.message ? res.json.message : `HTTP ${res.status}`;
-                    throw new Error(`Gist read failed (${msg})`);
-                }
-                const files = res.json.files || {};
-                const rawFile = files[GIST_SYNC_FILENAME] || Object.values(files).find(f => f && /json$/i.test(f.filename || ''));
+
                 let remote = null;
-                if (rawFile && rawFile.content) {
-                    try { remote = JSON.parse(rawFile.content); } catch { remote = null; }
+                let hasRawFile = false;
+                if (res.status === 304 && cloudMeta.lastRemoteDoc) {
+                    remote = cloudMeta.lastRemoteDoc;
+                    hasRawFile = true;
+                } else {
+                    if (res.status < 200 || res.status >= 300 || !res.json) {
+                        throw applyRateLimitBackoff(res, 'Gist read failed');
+                    }
+                    if (res.headers && res.headers.etag) cloudMeta.etag = res.headers.etag;
+                    const files = res.json.files || {};
+                    const rawFile = files[GIST_SYNC_FILENAME] || Object.values(files).find(f => f && /json$/i.test(f.filename || ''));
+                    hasRawFile = Boolean(rawFile);
+                    if (rawFile && rawFile.content) {
+                        try { remote = JSON.parse(rawFile.content); } catch { remote = null; }
+                    }
+                    if (remote) cloudMeta.lastRemoteDoc = remote;
                 }
 
                 const { localAhead } = mergeRemotePayload(remote);
@@ -1440,13 +1512,15 @@
                 };
 
                 const deviceMissing = !(remote && remote.devices && remote.devices[cloudCfg.deviceId]);
-                let forceWrite = Boolean(pushLocal || localAhead || !rawFile || !remote || deviceMissing);
+                let wantWrite = Boolean(pushLocal || localAhead || !hasRawFile || !remote || deviceMissing);
+                let mustWriteNow = Boolean(mutator || !hasRawFile || !remote);
                 let triggerAction = null;
 
                 if (typeof mutator === 'function') {
                     const resMut = mutator(ctrl, remote);
                     if (resMut && typeof resMut === 'object') ctrl = resMut;
-                    forceWrite = true;
+                    wantWrite = true;
+                    mustWriteNow = true;
                 }
 
                 // Process incoming takeover or remote commands
@@ -1465,7 +1539,8 @@
                     if (cmd.action === 'stop') {
                         ctrl.command = null;
                         if (ctrl.ownerDeviceId === cloudCfg.deviceId) ctrl.running = false;
-                        forceWrite = true;
+                        wantWrite = true;
+                        mustWriteNow = true;
                         triggerAction = 'stop';
                     } else if (cmd.action === 'start') {
                         ctrl.ownerDeviceId = cloudCfg.deviceId;
@@ -1474,18 +1549,23 @@
                         ctrl.heartbeatAt = Date.now();
                         ctrl.seq = cmdSeq;
                         ctrl.command = null;
-                        forceWrite = true;
+                        wantWrite = true;
+                        mustWriteNow = true;
                         triggerAction = 'start';
                     }
                 }
 
-                // Keep heartbeat fresh while this device owns the active session
-                if (state.on && ctrl.ownerDeviceId === cloudCfg.deviceId && ctrl.running) {
+                // Renew heartbeat at most once per CLOUD_HEARTBEAT_GAP_MS to avoid secondary Gist PATCH rate limits
+                const sinceWrite = Date.now() - (cloudMeta.lastWriteAt || 0);
+                if (state.on && ctrl.ownerDeviceId === cloudCfg.deviceId && ctrl.running && sinceWrite >= CLOUD_HEARTBEAT_GAP_MS) {
                     ctrl.heartbeatAt = Date.now();
-                    forceWrite = true;
+                    wantWrite = true;
                 }
 
-                if (forceWrite) {
+                const canBackgroundWrite = sinceWrite >= CLOUD_MIN_WRITE_GAP_MS && !(cloudMeta.rateLimitUntil > Date.now());
+                const doWrite = wantWrite && (immediate || mustWriteNow || canBackgroundWrite);
+
+                if (doWrite) {
                     const payload = buildCloudPayload(mergedDevices, ctrl);
                     const patchRes = await cloudHttp({
                         method: 'PATCH',
@@ -1498,17 +1578,22 @@
                         }
                     });
                     if (patchRes.status < 200 || patchRes.status >= 300) {
-                        const msg = patchRes.json && patchRes.json.message ? patchRes.json.message : `HTTP ${patchRes.status}`;
-                        throw new Error(`Gist write failed (${msg})`);
+                        throw applyRateLimitBackoff(patchRes, 'Gist write failed');
                     }
+                    if (patchRes.headers && patchRes.headers.etag) cloudMeta.etag = patchRes.headers.etag;
+                    cloudMeta.lastRemoteDoc = payload;
+                    cloudMeta.lastWriteAt = Date.now();
                     cloudDirty = false;
                     cloudMeta.remoteStatus = payload.remoteStatus;
-                } else if (remote && remote.remoteStatus) {
-                    cloudMeta.remoteStatus = remote.remoteStatus;
+                } else {
+                    if (wantWrite) cloudDirty = true;
+                    if (remote && remote.remoteStatus) cloudMeta.remoteStatus = remote.remoteStatus;
                 }
 
                 cloudMeta.lastSyncAt = Date.now();
                 cloudMeta.lastError = '';
+                cloudMeta.rateLimitUntil = 0;
+                cloudMeta.backoffStreak = 0;
                 cloudMeta.devices = mergedDevices;
                 cloudMeta.control = ctrl;
                 saveCloudMeta();
@@ -1563,13 +1648,17 @@
                     }
                 });
                 if (res.status < 200 || res.status >= 300 || !res.json || !res.json.id) {
-                    const msg = res.json && res.json.message ? res.json.message : `HTTP ${res.status}`;
-                    throw new Error(`Create Gist failed (${msg})`);
+                    throw applyRateLimitBackoff(res, 'Create Gist failed');
                 }
                 cloudCfg.gistId = res.json.id;
                 saveCloudCfg();
+                if (res.headers && res.headers.etag) cloudMeta.etag = res.headers.etag;
+                cloudMeta.lastRemoteDoc = payload;
                 cloudMeta.lastSyncAt = Date.now();
+                cloudMeta.lastWriteAt = Date.now();
                 cloudMeta.lastError = '';
+                cloudMeta.rateLimitUntil = 0;
+                cloudMeta.backoffStreak = 0;
                 cloudMeta.devices = payload.devices;
                 cloudMeta.control = payload.control;
                 saveCloudMeta();
@@ -1584,24 +1673,26 @@
         });
     }
 
-    function scheduleCloudPush(delayMs = 2000) {
+    function scheduleCloudPush(delayMs = 25000) {
         if (!isCloudConfigured()) return;
         cloudDirty = true;
         if (cloudPushTimer) return;
+        const effectiveDelay = Math.max(delayMs, (cloudMeta.lastWriteAt || 0) + CLOUD_MIN_WRITE_GAP_MS - Date.now(), (cloudMeta.rateLimitUntil || 0) - Date.now());
         cloudPushTimer = setTimeout(() => {
             cloudPushTimer = null;
             if (cloudDirty) syncCloud({ pushLocal: true });
-        }, delayMs);
+        }, Math.max(1000, effectiveDelay));
     }
 
     function onLocalStateMutated(kind) {
         broadcastTabSync(kind);
-        scheduleCloudPush(kind === 'cfg' ? 800 : 2000);
+        scheduleCloudPush(kind === 'cfg' ? 3000 : 25000);
     }
 
     function claimCloudControl() {
         return syncCloud({
             pushLocal: true,
+            immediate: true,
             mutator: () => ({
                 ownerDeviceId: cloudCfg.deviceId,
                 ownerName: cloudCfg.deviceName,
@@ -1617,6 +1708,7 @@
         if (!isCloudConfigured()) return Promise.resolve({ ok: false, skipped: true });
         return syncCloud({
             pushLocal: true,
+            immediate: true,
             mutator: ctrl => {
                 // Only clear running if WE still own it; never clear another device's takeover claim
                 if (ctrl.ownerDeviceId === cloudCfg.deviceId) {
@@ -1632,6 +1724,7 @@
         const seq = Date.now();
         return syncCloud({
             pushLocal: true,
+            immediate: true,
             mutator: ctrl => {
                 const next = { ...ctrl };
                 if (action === 'stop' && next.ownerDeviceId === targetDevice.id) {
@@ -1657,10 +1750,12 @@
         if (!isCloudConfigured()) return;
         const isPoller = tryAcquireLease(CLOUD_POLLER_KEY, TAB_POLLER_TTL_MS, state.on);
         if (!isPoller) return;
+        const now = Date.now();
+        if (cloudMeta.rateLimitUntil > now) return;
         const interval = state.on ? CLOUD_ACTIVE_POLL_MS : CLOUD_IDLE_POLL_MS;
-        if (Date.now() - lastCloudPollAt >= interval) {
-            lastCloudPollAt = Date.now();
-            syncCloud({ pushLocal: state.on || cloudDirty });
+        if (now - lastCloudPollAt >= interval) {
+            lastCloudPollAt = now;
+            syncCloud({ pushLocal: cloudDirty });
         }
     }, 3000);
 
@@ -2940,7 +3035,7 @@
         cloudSaveBtn.textContent = 'Syncing…';
         try {
             const res = cloudCfg.gistId
-                ? await syncCloud({ pushLocal: true })
+                ? await syncCloud({ pushLocal: true, immediate: true })
                 : await createPrivateGistAndSync();
             syncCloudInputs();
             if (res.ok) {
@@ -3190,7 +3285,7 @@
         resetRunStats();
         say('Saved snapshot to 7-day history and reset tracker.');
         paint();
-        if (isCloudConfigured()) syncCloud({ pushLocal: true });
+        if (isCloudConfigured()) syncCloud({ pushLocal: true, immediate: true });
     }
     panel.querySelector('#ds-trk-reset').addEventListener('click', handleCombatReset);
     panel.querySelector('#ds-fight-reset').addEventListener('click', handleCombatReset);
@@ -3273,7 +3368,7 @@
         say('Saved roulette summary to 7-day history and reset tracker.');
         paint();
         await syncRouletteState(true);
-        if (isCloudConfigured()) syncCloud({ pushLocal: true });
+        if (isCloudConfigured()) syncCloud({ pushLocal: true, immediate: true });
     });
 
     function paintRoulette() {
@@ -4523,7 +4618,7 @@
             try {
                 if (isCloudConfigured() && !opts.skipTakeoverWait) {
                     setAct(isResume ? 'Checking sync…' : 'Syncing…', 'Checking remote device status…', 'waiting');
-                    await syncCloud({ pushLocal: false });
+                    await syncCloud({ pushLocal: false, immediate: true });
                     if (!isWanted() || state.on) {
                         if (!state.on) setAct('Stopped', '', 'stopped');
                         return;
