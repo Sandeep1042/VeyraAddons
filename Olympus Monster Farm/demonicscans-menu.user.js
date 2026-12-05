@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DemonicScans Olympus Monster Farm
 // @namespace    https://demonicscans.org/
-// @version      2.2.1
+// @version      2.4.2
 // @description  Draggable mobile/desktop menu for automated Olympus regular monster fights with cross-device sync and remote control
 // @author       Sandeep1042
 // @match        https://demonicscans.org/*
@@ -9,7 +9,8 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM.xmlHttpRequest
 // @grant        unsafeWindow
-// @connect      api.github.com
+// @connect      firebaseio.com
+// @connect      firebasedatabase.app
 // @updateURL    https://raw.githubusercontent.com/Sandeep1042/VeyraAddons/main/Olympus%20Monster%20Farm/demonicscans-menu.user.js
 // @downloadURL  https://raw.githubusercontent.com/Sandeep1042/VeyraAddons/main/Olympus%20Monster%20Farm/demonicscans-menu.user.js
 // @homepageURL  https://github.com/Sandeep1042/VeyraAddons
@@ -39,6 +40,7 @@
     const STATS_KEY = 'ds_olympus_stats_v1';
     const LOG_KEY = 'ds_olympus_log_v1';
     const ROULETTE_KEY = 'ds_olympus_roulette_v1';
+    const LOOT_EXP_KEY = 'ds_olympus_loot_exp_v1';
     const CLOUD_CFG_KEY = 'ds_olympus_cloud_cfg_v1';
     const CLOUD_META_KEY = 'ds_olympus_cloud_meta_v1';
     const CLOUD_POLLER_KEY = 'ds_olympus_cloud_poller_v1';
@@ -515,9 +517,10 @@
         const today = ensureDailyBucket();
 
         if (isRatSpin && Array.isArray(j.result) && j.result.length) {
+            const getEntryId = entry => (entry && typeof entry === 'object' ? (entry.item_id ?? entry.id) : entry);
             const spins = j.result.length;
-            const lsp = j.result.filter(id => Number(id) === LSP_ITEM_ID).length;
-            const asp = j.result.filter(id => Number(id) === ASP_ITEM_ID).length;
+            const lsp = j.result.filter(entry => Number(getEntryId(entry)) === LSP_ITEM_ID).length;
+            const asp = j.result.filter(entry => Number(getEntryId(entry)) === ASP_ITEM_ID).length;
             roulette.totalSpins += spins;
             roulette.ratsSpentOnWheel += spins * price;
             roulette.lspWon += lsp;
@@ -847,24 +850,37 @@
     }
 
     // =========================================================================
-    // Cross-Device Cloud Sync (GitHub Gist) & Multi-Tab Coordinator
+    // Cross-Device Cloud Sync (Firebase Realtime DB) & Multi-Tab Coordinator
     // =========================================================================
-    const GIST_SYNC_FILENAME = 'ds-olympus-sync.json';
-    const CLOUD_ACTIVE_POLL_MS = 12000;
-    const CLOUD_IDLE_POLL_MS = 25000;
-    const CLOUD_HEARTBEAT_GAP_MS = 60000;
-    const CLOUD_MIN_WRITE_GAP_MS = 30000;
-    const CLOUD_LEASE_STALE_MS = 180000;
+    const CLOUD_ACTIVE_POLL_MS = 4000;
+    const CLOUD_IDLE_POLL_MS = 5000;
+    const CLOUD_HEARTBEAT_GAP_MS = 30000;
+    const CLOUD_MIN_WRITE_GAP_MS = 5000;
+    const CLOUD_LEASE_STALE_MS = 120000;
     const TAB_POLLER_TTL_MS = 12000;
     const TAB_FARM_TTL_MS = 12000;
 
     const defaultDeviceName = () => (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent || '') ? 'Mobile' : 'Laptop');
 
+    function normalizeDbUrl(raw) {
+        let s = String(raw || '').trim();
+        if (!s) return '';
+        if (!/^https?:\/\//i.test(s)) s = 'https://' + s;
+        s = s.replace(/\/+$/, '').replace(/\.json$/i, '');
+        return s;
+    }
+
+    function normalizeRoomKey(raw) {
+        const clean = String(raw || 'main').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+        return clean || 'main';
+    }
+
     function loadCloudCfg() {
         const raw = loadJSON(CLOUD_CFG_KEY, {});
         const out = {
-            token: String(raw.token || '').trim(),
-            gistId: String(raw.gistId || '').trim(),
+            dbUrl: normalizeDbUrl(raw.dbUrl || ''),
+            roomKey: normalizeRoomKey(raw.roomKey || 'main'),
+            authSecret: String(raw.authSecret || '').trim(),
             deviceId: String(raw.deviceId || '').trim(),
             deviceName: String(raw.deviceName || '').trim() || defaultDeviceName()
         };
@@ -880,8 +896,6 @@
         return {
             lastSyncAt: Number(raw.lastSyncAt) || 0,
             lastWriteAt: Number(raw.lastWriteAt) || 0,
-            rateLimitUntil: Number(raw.rateLimitUntil) || 0,
-            backoffStreak: Number(raw.backoffStreak) || 0,
             etag: String(raw.etag || ''),
             lastRemoteDoc: raw.lastRemoteDoc && typeof raw.lastRemoteDoc === 'object' ? raw.lastRemoteDoc : null,
             lastError: String(raw.lastError || ''),
@@ -902,7 +916,16 @@
         saveJSON(CLOUD_META_KEY, cloudMeta);
         broadcastTabSync('meta');
     };
-    const isCloudConfigured = () => Boolean(cloudCfg.token && cloudCfg.gistId);
+    const isCloudConfigured = () => Boolean(normalizeDbUrl(cloudCfg.dbUrl));
+
+    function firebaseUrl(subPath = '') {
+        const base = normalizeDbUrl(cloudCfg.dbUrl);
+        if (!base) return '';
+        const room = normalizeRoomKey(cloudCfg.roomKey);
+        const sub = subPath ? '/' + subPath.replace(/^\/+/, '') : '';
+        const authQ = cloudCfg.authSecret ? `?auth=${encodeURIComponent(cloudCfg.authSecret)}` : '';
+        return `${base}/olympus_sync/${encodeURIComponent(room)}${sub}.json${authQ}`;
+    }
 
     const cloudBc = typeof BroadcastChannel === 'function' ? new BroadcastChannel(CLOUD_BC_NAME) : null;
     function broadcastTabSync(kind) {
@@ -1071,7 +1094,7 @@
         return out;
     }
 
-    function cloudHttp({ method = 'GET', url, token, body = null, headers: extraHeaders = null }) {
+    function cloudHttp({ method = 'GET', url, body = null, headers: extraHeaders = null }) {
         return new Promise((resolve, reject) => {
             const gmReq = typeof GM_xmlhttpRequest === 'function'
                 ? GM_xmlhttpRequest
@@ -1081,9 +1104,7 @@
                 return;
             }
             const headers = {
-                Accept: 'application/vnd.github+json',
-                Authorization: `Bearer ${token}`,
-                'X-GitHub-Api-Version': '2022-11-28',
+                Accept: 'application/json',
                 ...(extraHeaders || {})
             };
             if (body !== null) headers['Content-Type'] = 'application/json';
@@ -1092,10 +1113,10 @@
                 url,
                 headers,
                 data: body !== null ? JSON.stringify(body) : undefined,
-                timeout: 15000,
+                timeout: 12000,
                 onload: res => {
                     let json = null;
-                    try { json = res.responseText ? JSON.parse(res.responseText) : null; } catch { /* ignore */ }
+                    try { json = res.responseText && res.responseText !== 'null' ? JSON.parse(res.responseText) : null; } catch { /* ignore */ }
                     resolve({
                         status: res.status,
                         text: res.responseText || '',
@@ -1103,36 +1124,18 @@
                         headers: parseRawHeaders(res.responseHeaders)
                     });
                 },
-                onerror: () => reject(new Error('Network error reaching api.github.com')),
-                ontimeout: () => reject(new Error('GitHub API request timed out'))
+                onerror: () => reject(new Error('Network error reaching Firebase RTDB')),
+                ontimeout: () => reject(new Error('Firebase RTDB request timed out'))
             });
         });
     }
 
-    function applyRateLimitBackoff(res, prefix) {
-        const msg = (res && res.json && res.json.message) ? res.json.message : `HTTP ${res ? res.status : 0}`;
-        const hdrs = (res && res.headers) || {};
-        const isRl = res && (res.status === 403 || res.status === 429)
-            && (/rate limit|secondary|abuse|too many/i.test(msg) || hdrs['x-ratelimit-remaining'] === '0' || hdrs['retry-after'] != null);
-        if (!isRl) return new Error(`${prefix} (${msg})`);
-
-        let waitMs = 0;
-        if (hdrs['retry-after']) {
-            const sec = parseInt(hdrs['retry-after'], 10);
-            if (Number.isFinite(sec) && sec > 0) waitMs = sec * 1000;
+    function formatCloudErr(res, prefix) {
+        const msg = (res && res.json && (res.json.error || res.json.message)) ? String(res.json.error || res.json.message) : `HTTP ${res ? res.status : 0}`;
+        if (res && (res.status === 401 || res.status === 403)) {
+            return new Error(`${prefix} (Permission denied — set Firebase RTDB rules or Auth Secret)`);
         }
-        if (!waitMs && hdrs['x-ratelimit-reset'] && hdrs['x-ratelimit-remaining'] === '0') {
-            const resetSec = parseInt(hdrs['x-ratelimit-reset'], 10);
-            if (Number.isFinite(resetSec) && resetSec > 0) waitMs = (resetSec * 1000) - Date.now() + 2000;
-        }
-        const streak = (cloudMeta.backoffStreak || 0) + 1;
-        cloudMeta.backoffStreak = streak;
-        if (!(waitMs > 0)) {
-            waitMs = Math.min(300000, 60000 * Math.pow(2, Math.min(2, streak - 1)));
-        }
-        waitMs = Math.min(15 * 60000, Math.max(5000, waitMs));
-        cloudMeta.rateLimitUntil = Date.now() + waitMs;
-        return new Error(`Rate limited — waiting ${Math.ceil(waitMs / 1000)}s`);
+        return new Error(`${prefix} (${msg})`);
     }
 
     function maxNumMap(a = {}, b = {}) {
@@ -1352,10 +1355,13 @@
             mergeRouletteState(remote.roulette);
         }
 
-        // 4. Live snapshot when this device is idle
+        // 4. Live snapshot ONLY while another remote device is actively running and newer than local server reads
         const snap = remote.liveSnapshot;
-        if (!state.on && snap && typeof snap === 'object' && (Number(snap.ts) || 0) > (Number(liveRes.lastSnapshotTs) || 0)) {
-            liveRes.lastSnapshotTs = Number(snap.ts);
+        const rCtrl = remote.control || {};
+        const remoteOwnerRunning = Boolean(rCtrl.running && rCtrl.ownerDeviceId && rCtrl.ownerDeviceId !== cloudCfg.deviceId && (Date.now() - Number(rCtrl.heartbeatAt || 0)) < CLOUD_LEASE_STALE_MS);
+        const snapTs = snap && typeof snap === 'object' ? (Number(snap.ts) || 0) : 0;
+        if (!state.on && remoteOwnerRunning && snapTs > (Number(liveRes.lastSnapshotTs) || 0) && snapTs >= (Number(liveRes.lastServerTs) || 0)) {
+            liveRes.lastSnapshotTs = snapTs;
             if (snap.stamCur !== undefined) liveRes.stamCur = snap.stamCur;
             if (snap.stamMax !== undefined) liveRes.stamMax = snap.stamMax;
             if (snap.hpCur !== undefined) liveRes.hpCur = snap.hpCur;
@@ -1455,45 +1461,29 @@
         return next;
     }
 
-    function syncCloud({ pushLocal = false, mutator = null, immediate = false } = {}) {
+    function syncCloud({ pushLocal = false, mutator = null, immediate = false, dataOnly = false, skipStopCheck = false } = {}) {
         if (!isCloudConfigured()) return Promise.resolve({ ok: false, skipped: true });
         return enqueueCloud(async () => {
             try {
-                const now = Date.now();
-                if (!immediate && cloudMeta.rateLimitUntil > now) {
-                    const leftSec = Math.max(1, Math.ceil((cloudMeta.rateLimitUntil - now) / 1000));
-                    cloudMeta.lastError = `Rate limit pause (${leftSec}s left)`;
-                    saveCloudMeta();
-                    if (typeof paint === 'function') paint();
-                    return { ok: false, rateLimited: true, error: cloudMeta.lastError };
-                }
-
-                const getHeaders = {};
-                if (cloudMeta.etag && !immediate) getHeaders['If-None-Match'] = cloudMeta.etag;
+                const dbEndpoint = firebaseUrl();
+                const getHeaders = { 'X-Firebase-ETag': 'true' };
+                if (cloudMeta.etag && !immediate && !dataOnly) getHeaders['If-None-Match'] = cloudMeta.etag;
 
                 const res = await cloudHttp({
                     method: 'GET',
-                    url: `https://api.github.com/gists/${encodeURIComponent(cloudCfg.gistId)}`,
-                    token: cloudCfg.token,
+                    url: dbEndpoint,
                     headers: getHeaders
                 });
 
                 let remote = null;
-                let hasRawFile = false;
                 if (res.status === 304 && cloudMeta.lastRemoteDoc) {
                     remote = cloudMeta.lastRemoteDoc;
-                    hasRawFile = true;
                 } else {
-                    if (res.status < 200 || res.status >= 300 || !res.json) {
-                        throw applyRateLimitBackoff(res, 'Gist read failed');
+                    if (res.status < 200 || res.status >= 300) {
+                        throw formatCloudErr(res, 'Sync read failed');
                     }
                     if (res.headers && res.headers.etag) cloudMeta.etag = res.headers.etag;
-                    const files = res.json.files || {};
-                    const rawFile = files[GIST_SYNC_FILENAME] || Object.values(files).find(f => f && /json$/i.test(f.filename || ''));
-                    hasRawFile = Boolean(rawFile);
-                    if (rawFile && rawFile.content) {
-                        try { remote = JSON.parse(rawFile.content); } catch { remote = null; }
-                    }
+                    remote = res.json && typeof res.json === 'object' ? res.json : null;
                     if (remote) cloudMeta.lastRemoteDoc = remote;
                 }
 
@@ -1512,27 +1502,27 @@
                 };
 
                 const deviceMissing = !(remote && remote.devices && remote.devices[cloudCfg.deviceId]);
-                let wantWrite = Boolean(pushLocal || localAhead || !hasRawFile || !remote || deviceMissing);
-                let mustWriteNow = Boolean(mutator || !hasRawFile || !remote);
+                let wantWrite = Boolean(pushLocal || localAhead || !remote || deviceMissing);
+                let mustWriteNow = Boolean(mutator || !remote || dataOnly);
                 let triggerAction = null;
 
-                if (typeof mutator === 'function') {
+                if (!dataOnly && typeof mutator === 'function') {
                     const resMut = mutator(ctrl, remote);
                     if (resMut && typeof resMut === 'object') ctrl = resMut;
                     wantWrite = true;
                     mustWriteNow = true;
                 }
 
-                // Process incoming takeover or remote commands
+                // Process incoming takeover or remote commands unless this is a pure Data-Only sync
                 const cmd = ctrl.command;
-                const cmdIsForMe = cmd && (!cmd.targetDeviceId || cmd.targetDeviceId === cloudCfg.deviceId);
+                const cmdIsForMe = !dataOnly && cmd && (!cmd.targetDeviceId || cmd.targetDeviceId === cloudCfg.deviceId);
                 const cmdSeq = cmd ? Number(cmd.seq || 0) : 0;
 
-                if (!mutator && ctrl.running && ctrl.ownerDeviceId && ctrl.ownerDeviceId !== cloudCfg.deviceId && (Date.now() - Number(ctrl.heartbeatAt || 0)) < CLOUD_LEASE_STALE_MS) {
+                if (!dataOnly && !mutator && !switchingHereInProgress && !skipStopCheck && ctrl.running && ctrl.ownerDeviceId && ctrl.ownerDeviceId !== cloudCfg.deviceId && (Date.now() - Number(ctrl.heartbeatAt || 0)) < CLOUD_LEASE_STALE_MS) {
                     if (state.on || isWanted()) {
                         setWanted(false);
                         state.stopReq = true;
-                        if (typeof say === 'function') say(`Stopped: taken over by ${ctrl.ownerName || 'other device'}.`, 'e');
+                        if (typeof say === 'function') say(`Stopped: switched to ${ctrl.ownerName || 'other device'}.`, 'e');
                     }
                 } else if (cmdIsForMe && cmdSeq > (cloudMeta.lastHandledSeq || 0)) {
                     cloudMeta.lastHandledSeq = cmdSeq;
@@ -1555,36 +1545,49 @@
                     }
                 }
 
-                // Renew heartbeat at most once per CLOUD_HEARTBEAT_GAP_MS to avoid secondary Gist PATCH rate limits
                 const sinceWrite = Date.now() - (cloudMeta.lastWriteAt || 0);
-                if (state.on && ctrl.ownerDeviceId === cloudCfg.deviceId && ctrl.running && sinceWrite >= CLOUD_HEARTBEAT_GAP_MS) {
+                if (!dataOnly && state.on && ctrl.ownerDeviceId === cloudCfg.deviceId && ctrl.running && sinceWrite >= CLOUD_HEARTBEAT_GAP_MS) {
                     ctrl.heartbeatAt = Date.now();
                     wantWrite = true;
                 }
 
-                const canBackgroundWrite = sinceWrite >= CLOUD_MIN_WRITE_GAP_MS && !(cloudMeta.rateLimitUntil > Date.now());
+                const canBackgroundWrite = sinceWrite >= CLOUD_MIN_WRITE_GAP_MS;
                 const doWrite = wantWrite && (immediate || mustWriteNow || canBackgroundWrite);
 
                 if (doWrite) {
                     const payload = buildCloudPayload(mergedDevices, ctrl);
-                    const patchRes = await cloudHttp({
-                        method: 'PATCH',
-                        url: `https://api.github.com/gists/${encodeURIComponent(cloudCfg.gistId)}`,
-                        token: cloudCfg.token,
-                        body: {
-                            files: {
-                                [GIST_SYNC_FILENAME]: { content: JSON.stringify(payload, null, 2) }
-                            }
-                        }
-                    });
-                    if (patchRes.status < 200 || patchRes.status >= 300) {
-                        throw applyRateLimitBackoff(patchRes, 'Gist write failed');
+                    let writeBody = payload;
+                    let writeMethod = 'PUT';
+                    if (dataOnly) {
+                        // Data-Only Sync: PATCH only data/settings/history/devices, never touching control/running state
+                        writeMethod = 'PATCH';
+                        writeBody = {
+                            version: payload.version,
+                            updatedAt: payload.updatedAt,
+                            updatedBy: payload.updatedBy,
+                            cfg: payload.cfg,
+                            stats: payload.stats,
+                            roulette: payload.roulette,
+                            devices: payload.devices
+                        };
                     }
-                    if (patchRes.headers && patchRes.headers.etag) cloudMeta.etag = patchRes.headers.etag;
-                    cloudMeta.lastRemoteDoc = payload;
+                    const writeRes = await cloudHttp({
+                        method: writeMethod,
+                        url: dbEndpoint,
+                        body: writeBody,
+                        headers: { 'X-Firebase-ETag': 'true' }
+                    });
+                    if (writeRes.status < 200 || writeRes.status >= 300) {
+                        throw formatCloudErr(writeRes, 'Sync write failed');
+                    }
+                    if (writeRes.headers && writeRes.headers.etag) cloudMeta.etag = writeRes.headers.etag;
+                    else cloudMeta.etag = '';
+                    cloudMeta.lastRemoteDoc = dataOnly
+                        ? { ...(remote || {}), ...writeBody, control: ctrl }
+                        : payload;
                     cloudMeta.lastWriteAt = Date.now();
                     cloudDirty = false;
-                    cloudMeta.remoteStatus = payload.remoteStatus;
+                    if (!dataOnly) cloudMeta.remoteStatus = payload.remoteStatus;
                 } else {
                     if (wantWrite) cloudDirty = true;
                     if (remote && remote.remoteStatus) cloudMeta.remoteStatus = remote.remoteStatus;
@@ -1592,8 +1595,6 @@
 
                 cloudMeta.lastSyncAt = Date.now();
                 cloudMeta.lastError = '';
-                cloudMeta.rateLimitUntil = 0;
-                cloudMeta.backoffStreak = 0;
                 cloudMeta.devices = mergedDevices;
                 cloudMeta.control = ctrl;
                 saveCloudMeta();
@@ -1607,13 +1608,13 @@
                     setWanted(true);
                     setTimeout(() => {
                         if (isWanted() && !state.on && !isAnotherTabFarmingLocally()) {
-                            launchFarm(false, { skipTakeoverWait: true });
+                            launchFarm(false, { skipRemoteCheck: true, alreadyClaimed: true });
                         }
                     }, 50);
                 }
 
                 if (typeof paint === 'function') paint();
-                return { ok: true, control: ctrl };
+                return { ok: true, control: ctrl, remote: cloudMeta.lastRemoteDoc };
             } catch (e) {
                 cloudMeta.lastError = e.message || String(e);
                 saveCloudMeta();
@@ -1623,70 +1624,24 @@
         });
     }
 
-    async function createPrivateGistAndSync() {
-        if (!cloudCfg.token) return { ok: false, error: 'GitHub Token is required.' };
-        return enqueueCloud(async () => {
-            try {
-                const payload = buildCloudPayload(cloudMeta.devices, {
-                    ownerDeviceId: state.on ? cloudCfg.deviceId : '',
-                    ownerName: state.on ? cloudCfg.deviceName : '',
-                    running: Boolean(state.on),
-                    heartbeatAt: state.on ? Date.now() : 0,
-                    seq: Date.now(),
-                    command: null
-                });
-                const res = await cloudHttp({
-                    method: 'POST',
-                    url: 'https://api.github.com/gists',
-                    token: cloudCfg.token,
-                    body: {
-                        description: 'DemonicScans Olympus Farm Sync (Private)',
-                        public: false,
-                        files: {
-                            [GIST_SYNC_FILENAME]: { content: JSON.stringify(payload, null, 2) }
-                        }
-                    }
-                });
-                if (res.status < 200 || res.status >= 300 || !res.json || !res.json.id) {
-                    throw applyRateLimitBackoff(res, 'Create Gist failed');
-                }
-                cloudCfg.gistId = res.json.id;
-                saveCloudCfg();
-                if (res.headers && res.headers.etag) cloudMeta.etag = res.headers.etag;
-                cloudMeta.lastRemoteDoc = payload;
-                cloudMeta.lastSyncAt = Date.now();
-                cloudMeta.lastWriteAt = Date.now();
-                cloudMeta.lastError = '';
-                cloudMeta.rateLimitUntil = 0;
-                cloudMeta.backoffStreak = 0;
-                cloudMeta.devices = payload.devices;
-                cloudMeta.control = payload.control;
-                saveCloudMeta();
-                if (typeof paint === 'function') paint();
-                return { ok: true, gistId: res.json.id };
-            } catch (e) {
-                cloudMeta.lastError = e.message || String(e);
-                saveCloudMeta();
-                if (typeof paint === 'function') paint();
-                return { ok: false, error: cloudMeta.lastError };
-            }
-        });
+    function syncDataOnly() {
+        return syncCloud({ pushLocal: true, immediate: true, dataOnly: true });
     }
 
-    function scheduleCloudPush(delayMs = 25000) {
+    function scheduleCloudPush(delayMs = 5000) {
         if (!isCloudConfigured()) return;
         cloudDirty = true;
         if (cloudPushTimer) return;
-        const effectiveDelay = Math.max(delayMs, (cloudMeta.lastWriteAt || 0) + CLOUD_MIN_WRITE_GAP_MS - Date.now(), (cloudMeta.rateLimitUntil || 0) - Date.now());
+        const effectiveDelay = Math.max(delayMs, (cloudMeta.lastWriteAt || 0) + CLOUD_MIN_WRITE_GAP_MS - Date.now());
         cloudPushTimer = setTimeout(() => {
             cloudPushTimer = null;
             if (cloudDirty) syncCloud({ pushLocal: true });
-        }, Math.max(1000, effectiveDelay));
+        }, Math.max(800, effectiveDelay));
     }
 
     function onLocalStateMutated(kind) {
         broadcastTabSync(kind);
-        scheduleCloudPush(kind === 'cfg' ? 3000 : 25000);
+        scheduleCloudPush(kind === 'cfg' ? 1500 : 5000);
     }
 
     function claimCloudControl() {
@@ -1710,7 +1665,6 @@
             pushLocal: true,
             immediate: true,
             mutator: ctrl => {
-                // Only clear running if WE still own it; never clear another device's takeover claim
                 if (ctrl.ownerDeviceId === cloudCfg.deviceId) {
                     return { ...ctrl, running: false, heartbeatAt: Date.now() };
                 }
@@ -1719,7 +1673,7 @@
         });
     }
 
-    function sendRemoteDeviceCommand(action, targetDevice) {
+    function sendRemoteDeviceCommand(action, targetDevice, opts = {}) {
         if (!isCloudConfigured() || !targetDevice) return Promise.resolve({ ok: false });
         const seq = Date.now();
         return syncCloud({
@@ -1727,7 +1681,7 @@
             immediate: true,
             mutator: ctrl => {
                 const next = { ...ctrl };
-                if (action === 'stop' && next.ownerDeviceId === targetDevice.id) {
+                if (action === 'stop' && !opts.keepRunningUntilAck && next.ownerDeviceId === targetDevice.id) {
                     next.running = false;
                 }
                 next.command = {
@@ -1751,13 +1705,12 @@
         const isPoller = tryAcquireLease(CLOUD_POLLER_KEY, TAB_POLLER_TTL_MS, state.on);
         if (!isPoller) return;
         const now = Date.now();
-        if (cloudMeta.rateLimitUntil > now) return;
         const interval = state.on ? CLOUD_ACTIVE_POLL_MS : CLOUD_IDLE_POLL_MS;
         if (now - lastCloudPollAt >= interval) {
             lastCloudPollAt = now;
             syncCloud({ pushLocal: cloudDirty });
         }
-    }, 3000);
+    }, 2500);
 
     const releaseAllTabLeases = () => {
         releaseLease(CLOUD_POLLER_KEY);
@@ -1785,6 +1738,14 @@
             const el = doc.querySelector(sel);
             if (el) {
                 const v = validUid(el.value);
+                if (v) return v;
+            }
+        }
+        for (const sel of ['.game-topbar a[href*="pid="]', 'nav a[href*="pid="]', 'a[href*="player.php"][href*="pid="]']) {
+            const el = doc.querySelector(sel);
+            if (el) {
+                const m = String(el.getAttribute('href') || '').match(/[?&]pid=(\d{1,12})\b/i);
+                const v = m ? validUid(m[1]) : '';
                 if (v) return v;
             }
         }
@@ -1923,13 +1884,14 @@
 
     async function fetchClassSkills(extraUrls = []) {
         if (Object.keys(rememberClassSkills(document)).length) return loadClassSkills();
-        for (const url of [...extraUrls, '/active_wave.php?gate=5&wave=17']) {
+        const urls = Array.from(new Set([...extraUrls, location.pathname + location.search, '/active_wave.php?gate=5&wave=17', '/active_wave.php?gate=5&wave=10'].filter(Boolean)));
+        for (const url of urls) {
             try {
                 const doc = await getDoc(url);
                 if (Object.keys(rememberClassSkills(doc)).length) return loadClassSkills();
                 if (url.startsWith('/active_wave')) {
-                    const card = doc.querySelector('.monster-card[data-joined="1"][data-monster-id]') || doc.querySelector('.monster-card[data-monster-id]');
-                    if (card) {
+                    const cards = Array.from(doc.querySelectorAll('.monster-card[data-joined="1"][data-dead="0"][data-monster-id], .monster-card[data-joined="1"][data-monster-id]')).slice(0, 3);
+                    for (const card of cards) {
                         const bDoc = await getDoc('/battle.php?id=' + encodeURIComponent(card.dataset.monsterId));
                         if (Object.keys(rememberClassSkills(bDoc)).length) return loadClassSkills();
                     }
@@ -2052,6 +2014,7 @@
         }
         .ds-state[data-s="running"] { background: #1a3d2f; color: #7fe3a7; }
         .ds-state[data-s="waiting"] { background: #3b3016; color: #FFD369; }
+        .ds-state[data-s="remote_active"] { background: #3b3016; color: #FFD369; }
         .ds-state[data-s="error"] { background: #421d23; color: #ff9a9a; }
         .ds-close {
             background: transparent;
@@ -2592,7 +2555,8 @@
                             <span class="ds-rem-badge" data-r="remInfo">Sync: Checking…</span>
                             <select class="ds-sel" data-r="remDevSel" style="width:auto;max-width:120px;padding:3px 6px;font-size:11px;" hidden></select>
                         </div>
-                        <div class="ds-rem-acts">
+                        <div class="ds-rem-acts" style="flex-wrap:wrap;">
+                            <button type="button" class="ds-btn accent" style="flex:1;" data-r="remTakeover" hidden>⚡ Stop Other, Sync &amp; Start Here</button>
                             <button type="button" class="ds-btn" style="flex:1;" data-r="remBtn" hidden>▶ Start on Other</button>
                         </div>
                     </div>
@@ -2810,26 +2774,29 @@
                     </div>
                     <div style="background:#141520;border:1px solid #232437;border-radius:8px;padding:9px 10px;display:flex;flex-direction:column;gap:7px;">
                         <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                            <b style="font-size:12.5px;color:#FFD369;">☁️ Cross-Device Sync (GitHub Gist)</b>
+                            <b style="font-size:12.5px;color:#FFD369;">☁️ Cross-Device Sync (Firebase RTDB)</b>
                             <span class="ds-note" data-r="cloudBadge" style="font-size:11px;">Off</span>
                         </div>
                         <label class="ds-lbl">This device name
                             <input type="text" class="ds-in" id="ds-cloud-name" maxlength="24" placeholder="Laptop or Mobile">
                         </label>
-                        <label class="ds-lbl">GitHub Token (<code>gist</code> scope)
-                            <input type="password" class="ds-in" id="ds-cloud-token" autocomplete="off" placeholder="ghp_... or github_pat_...">
+                        <label class="ds-lbl">Firebase Database URL
+                            <input type="url" class="ds-in" id="ds-cloud-url" autocomplete="off" placeholder="https://your-app-default-rtdb.firebaseio.com">
                         </label>
-                        <div style="display:flex;gap:6px;align-items:flex-end;">
-                            <label class="ds-lbl" style="flex:1;">Private Gist ID (blank on 1st device to auto-create)
-                                <input type="text" class="ds-in" id="ds-cloud-gist" autocomplete="off" placeholder="Auto-create or paste Gist ID">
+                        <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;">
+                            <label class="ds-lbl">Room Key (optional)
+                                <input type="text" class="ds-in" id="ds-cloud-room" autocomplete="off" placeholder="main">
                             </label>
-                            <button type="button" class="ds-btn" id="ds-cloud-copy">Copy</button>
+                            <label class="ds-lbl">Auth Secret (optional)
+                                <input type="password" class="ds-in" id="ds-cloud-secret" autocomplete="off" placeholder="None">
+                            </label>
                         </div>
-                        <div style="display:flex;gap:6px;">
-                            <button type="button" class="ds-btn" style="flex:1;" id="ds-cloud-save">Save &amp; Sync Now</button>
+                        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                            <button type="button" class="ds-btn accent" style="flex:1;" id="ds-cloud-save">Save &amp; Connect</button>
+                            <button type="button" class="ds-btn" id="ds-cloud-sync-only" title="Sync data &amp; stats without changing active device">↻ Sync Data Only</button>
                             <button type="button" class="ds-btn" id="ds-cloud-clear">Disconnect</button>
                         </div>
-                        <div class="ds-note" data-r="cloudInfo">Use the same GitHub Token &amp; Gist ID on Laptop and Mobile.</div>
+                        <div class="ds-note" data-r="cloudInfo">Paste the same Firebase Realtime DB URL on Laptop and Mobile (no GitHub rate limits).</div>
                     </div>
                 </div>
             </div>
@@ -3007,71 +2974,79 @@
     });
 
     const cloudNameIn = panel.querySelector('#ds-cloud-name');
-    const cloudTokenIn = panel.querySelector('#ds-cloud-token');
-    const cloudGistIn = panel.querySelector('#ds-cloud-gist');
+    const cloudUrlIn = panel.querySelector('#ds-cloud-url');
+    const cloudRoomIn = panel.querySelector('#ds-cloud-room');
+    const cloudSecretIn = panel.querySelector('#ds-cloud-secret');
     const cloudSaveBtn = panel.querySelector('#ds-cloud-save');
-    const cloudCopyBtn = panel.querySelector('#ds-cloud-copy');
+    const cloudSyncOnlyBtn = panel.querySelector('#ds-cloud-sync-only');
     const cloudClearBtn = panel.querySelector('#ds-cloud-clear');
 
     function syncCloudInputs() {
         cloudNameIn.value = cloudCfg.deviceName || defaultDeviceName();
-        cloudTokenIn.value = cloudCfg.token || '';
-        cloudGistIn.value = cloudCfg.gistId || '';
+        cloudUrlIn.value = cloudCfg.dbUrl || '';
+        cloudRoomIn.value = cloudCfg.roomKey || 'main';
+        cloudSecretIn.value = cloudCfg.authSecret || '';
     }
     syncCloudInputs();
 
     cloudSaveBtn.addEventListener('click', async () => {
         cloudCfg.deviceName = cloudNameIn.value.trim() || defaultDeviceName();
-        cloudCfg.token = cloudTokenIn.value.trim();
-        cloudCfg.gistId = cloudGistIn.value.trim();
+        cloudCfg.dbUrl = normalizeDbUrl(cloudUrlIn.value);
+        cloudCfg.roomKey = normalizeRoomKey(cloudRoomIn.value);
+        cloudCfg.authSecret = cloudSecretIn.value.trim();
         saveCloudCfg();
-        if (!cloudCfg.token) {
-            cloudMeta.lastError = 'GitHub Token (gist scope) is required.';
+        if (!cloudCfg.dbUrl) {
+            cloudMeta.lastError = 'Firebase Database URL is required.';
             saveCloudMeta();
             paint();
             return;
         }
         cloudSaveBtn.disabled = true;
-        cloudSaveBtn.textContent = 'Syncing…';
+        cloudSaveBtn.textContent = 'Connecting…';
         try {
-            const res = cloudCfg.gistId
-                ? await syncCloud({ pushLocal: true, immediate: true })
-                : await createPrivateGistAndSync();
+            const res = await syncCloud({ pushLocal: true, immediate: true });
             syncCloudInputs();
-            if (res.ok) {
-                say(res.gistId ? `Created private Gist ${res.gistId} & synced.` : 'Cloud Gist synced.', 'g');
-            } else {
-                say(`Cloud sync failed: ${res.error || 'unknown error'}`, 'e');
-            }
+            if (res.ok) say(`Connected Firebase RTDB (${cloudCfg.deviceName}) & synced.`, 'g');
+            else say(`Firebase sync failed: ${res.error || 'unknown error'}`, 'e');
         } finally {
             cloudSaveBtn.disabled = false;
-            cloudSaveBtn.textContent = 'Save & Sync Now';
+            cloudSaveBtn.textContent = 'Save & Connect';
             paint();
         }
     });
 
-    cloudCopyBtn.addEventListener('click', async () => {
-        const id = cloudGistIn.value.trim() || cloudCfg.gistId || '';
-        if (!id) { say('Save with Token first to create a Gist ID.'); return; }
+    cloudSyncOnlyBtn.addEventListener('click', async () => {
+        cloudCfg.deviceName = cloudNameIn.value.trim() || defaultDeviceName();
+        cloudCfg.dbUrl = normalizeDbUrl(cloudUrlIn.value);
+        cloudCfg.roomKey = normalizeRoomKey(cloudRoomIn.value);
+        cloudCfg.authSecret = cloudSecretIn.value.trim();
+        saveCloudCfg();
+        if (!isCloudConfigured()) {
+            say('Enter Firebase Database URL first.', 'e');
+            return;
+        }
+        cloudSyncOnlyBtn.disabled = true;
+        cloudSyncOnlyBtn.textContent = '↻ Syncing…';
         try {
-            await navigator.clipboard.writeText(id);
-            say('Copied Gist ID to clipboard.', 'g');
-        } catch {
-            window.prompt('Copy Gist ID:', id);
+            const res = await syncDataOnly();
+            if (res.ok) say('Data synced (settings & trackers only; running state untouched).', 'g');
+            else say(`Data sync failed: ${res.error || 'unknown error'}`, 'e');
+        } finally {
+            cloudSyncOnlyBtn.disabled = false;
+            cloudSyncOnlyBtn.textContent = '↻ Sync Data Only';
+            paint();
         }
     });
 
     cloudClearBtn.addEventListener('click', () => {
-        cloudCfg.token = '';
-        cloudCfg.gistId = '';
+        cloudCfg.dbUrl = '';
+        cloudCfg.authSecret = '';
+        cloudCfg.roomKey = 'main';
         saveCloudCfg();
+        saveJSON(CLOUD_META_KEY, {});
         cloudMeta = loadCloudMeta();
-        cloudMeta.lastError = '';
-        cloudMeta.lastSyncAt = 0;
-        cloudMeta.control = { ownerDeviceId: '', ownerName: '', running: false, heartbeatAt: 0, seq: 0, command: null };
-        saveCloudMeta();
         syncCloudInputs();
-        say('Disconnected GitHub Gist sync on this device.');
+        say('Disconnected Firebase sync on this device.');
         paint();
     });
 
@@ -3099,7 +3074,14 @@
         expPct: null,
         level: null,
         hasDomHpMana: false,
-        lastFetchAt: 0
+        lastFetchAt: 0,
+        lastServerTs: 0,
+        lastSnapshotTs: 0
+    };
+    const docSeenRes = {
+        stamCur: null, stamMax: null, hpCur: null, hpMax: null,
+        manaCur: null, manaMax: null, expCur: null, expMax: null,
+        expPct: null, level: null
     };
 
     function parsePair(text) {
@@ -3115,12 +3097,30 @@
 
     function readResourcesFromDoc(doc = document) {
         let changed = false;
+        const isPageDom = doc === document;
+        const accept = (key, val) => {
+            if (val === null || val === undefined || (typeof val === 'number' && !Number.isFinite(val))) return;
+            if (!isPageDom) {
+                if (liveRes[key] !== val) changed = true;
+                liveRes[key] = val;
+                return;
+            }
+            const prevDoc = docSeenRes[key];
+            const domActuallyMutated = prevDoc !== null && val !== prevDoc;
+            docSeenRes[key] = val;
+            if (liveRes[key] === null || (!state.on && domActuallyMutated)) {
+                if (liveRes[key] !== val) changed = true;
+                liveRes[key] = val;
+            }
+        };
+
         const sp = doc.querySelector('#stamina_span');
         if (sp) {
-            const cur = parseInt(sp.textContent.replace(/\D/g, ''), 10);
-            if (Number.isFinite(cur)) { liveRes.stamCur = cur; changed = true; }
             const pair = sp.parentElement ? parsePair(sp.parentElement.textContent) : null;
-            if (pair) { liveRes.stamMax = pair[1]; changed = true; }
+            const numMatch = sp.textContent.replace(/,/g, '').match(/\d+/);
+            const cur = numMatch ? parseInt(numMatch[0], 10) : (pair ? pair[0] : NaN);
+            if (Number.isFinite(cur)) accept('stamCur', cur);
+            if (pair) accept('stamMax', pair[1]);
         }
 
         let foundHpMana = false;
@@ -3130,35 +3130,32 @@
             const pair = parsePair(meta);
             if (!pair) return;
             if (/\bhp\b|health|life/.test(lbl)) {
-                liveRes.hpCur = pair[0];
-                liveRes.hpMax = pair[1];
+                accept('hpCur', pair[0]);
+                accept('hpMax', pair[1]);
                 foundHpMana = true;
-                changed = true;
             } else if (/mana/.test(lbl)) {
-                liveRes.manaCur = pair[0];
-                liveRes.manaMax = pair[1];
+                accept('manaCur', pair[0]);
+                accept('manaMax', pair[1]);
                 foundHpMana = true;
-                changed = true;
             }
         });
 
         const pHp = doc.querySelector('#pHpText');
         if (pHp) {
             const pair = parsePair(pHp.textContent);
-            if (pair) { liveRes.hpCur = pair[0]; liveRes.hpMax = pair[1]; foundHpMana = true; changed = true; }
+            if (pair) { accept('hpCur', pair[0]); accept('hpMax', pair[1]); foundHpMana = true; }
         }
         const pMana = doc.querySelector('#pManaText');
         if (pMana) {
             const pair = parsePair(pMana.textContent);
-            if (pair) { liveRes.manaCur = pair[0]; liveRes.manaMax = pair[1]; foundHpMana = true; changed = true; }
+            if (pair) { accept('manaCur', pair[0]); accept('manaMax', pair[1]); foundHpMana = true; }
         }
         const lvEl = doc.querySelector('.gtb-level');
         let levelPromise = null;
         if (lvEl) {
             const lv = parseInt(lvEl.textContent.replace(/\D/g, ''), 10);
             if (Number.isFinite(lv) && lv > 0) {
-                if (liveRes.level !== lv) changed = true;
-                liveRes.level = lv;
+                accept('level', lv);
                 levelPromise = handleObservedLevel(lv);
             }
         }
@@ -3168,29 +3165,25 @@
             const pair = parsePair(xpEl.textContent);
             if (pair && pair[1] > 0) {
                 const pct = Math.min(100, Math.max(0, (pair[0] / pair[1]) * 100));
-                if (liveRes.expCur !== pair[0] || liveRes.expMax !== pair[1]) changed = true;
-                liveRes.expCur = pair[0];
-                liveRes.expMax = pair[1];
-                liveRes.expPct = pct;
+                accept('expCur', pair[0]);
+                accept('expMax', pair[1]);
+                accept('expPct', pct);
             }
         } else {
             const fillEl = doc.querySelector('.gtb-exp-fill');
             if (fillEl && fillEl.style && fillEl.style.width) {
                 const pct = parseFloat(fillEl.style.width);
-                if (Number.isFinite(pct)) {
-                    liveRes.expPct = Math.min(100, Math.max(0, pct));
-                    changed = true;
-                }
+                if (Number.isFinite(pct)) accept('expPct', Math.min(100, Math.max(0, pct)));
             }
         }
 
-        if (doc === document) liveRes.hasDomHpMana = foundHpMana;
+        if (isPageDom) liveRes.hasDomHpMana = foundHpMana;
+        else liveRes.lastServerTs = Date.now();
         return { changed, levelPromise };
     }
 
     let resFetchInFlight = null;
     async function refreshResources(force = false) {
-        readResourcesFromDoc(document);
         if (!force && Date.now() - liveRes.lastFetchAt < 5000) return;
         if (resFetchInFlight) return resFetchInFlight;
         liveRes.lastFetchAt = Date.now();
@@ -3215,22 +3208,27 @@
             return Number.isFinite(n) ? n : null;
         };
         const st = n0(j.stamina);
-        if (st !== null) { liveRes.stamCur = st; changed = true; }
+        if (st !== null) { if (liveRes.stamCur !== st) changed = true; liveRes.stamCur = st; }
         const hp = j.retaliation ? n0(j.retaliation.user_hp_after) : n0(j.user_hp_after ?? j.user_hp);
-        if (hp !== null) { liveRes.hpCur = hp; changed = true; }
+        if (hp !== null) { if (liveRes.hpCur !== hp) changed = true; liveRes.hpCur = hp; }
         const mp = n0(j.mana ?? j.user_mana ?? (j.retaliation && j.retaliation.user_mana_after));
-        if (mp !== null) { liveRes.manaCur = mp; changed = true; }
+        if (mp !== null) { if (liveRes.manaCur !== mp) changed = true; liveRes.manaCur = mp; }
         const xpCur = n0(j.exp ?? j.user_exp);
         const xpMax = n0(j.exp_max ?? j.max_exp ?? j.next_level_exp);
         if (xpCur !== null) {
+            if (liveRes.expCur !== xpCur) changed = true;
             liveRes.expCur = xpCur;
             if (xpMax !== null && xpMax > 0) liveRes.expMax = xpMax;
             if (liveRes.expMax > 0) liveRes.expPct = Math.min(100, Math.max(0, (liveRes.expCur / liveRes.expMax) * 100));
-            changed = true;
         } else if (j.exp_percent !== undefined || j.exp_pct !== undefined) {
             const pct = parseFloat(j.exp_percent ?? j.exp_pct);
-            if (Number.isFinite(pct)) { liveRes.expPct = Math.min(100, Math.max(0, pct)); changed = true; }
+            if (Number.isFinite(pct)) {
+                const clamped = Math.min(100, Math.max(0, pct));
+                if (liveRes.expPct !== clamped) changed = true;
+                liveRes.expPct = clamped;
+            }
         }
+        liveRes.lastServerTs = Date.now();
         if (changed && typeof paint === 'function') paint();
     }
 
@@ -3543,6 +3541,54 @@
 
     let switchPendingTarget = null;
     let remoteCmdBusy = false;
+    let switchingHereInProgress = false;
+    let switchHereCancelReq = false;
+
+    async function switchToHereFromRemote() {
+        const remoteOwner = getRemoteOwnerInfo();
+        if (!remoteOwner || state.on || switchingHereInProgress || remoteCmdBusy) return;
+        switchingHereInProgress = true;
+        switchHereCancelReq = false;
+        setAct(`Switching from ${remoteOwner.name}…`, `Stopping ${remoteOwner.name}, syncing data & starting here…`, 'waiting');
+        say(`Stopping ${remoteOwner.name}, syncing data & starting here…`);
+        paint();
+        try {
+            // 1. Send Stop command (keep running flag until remote ACKs & flushes stats, or 6s timeout)
+            await sendRemoteDeviceCommand('stop', { id: remoteOwner.deviceId, name: remoteOwner.name }, { keepRunningUntilAck: true });
+
+            // 2. Wait up to 6s for the other device to ACK stop & flush its latest stats/config
+            const deadline = Date.now() + 6000;
+            while (Date.now() < deadline && !switchHereCancelReq) {
+                await sleep(500);
+                const check = await syncCloud({ pushLocal: false, immediate: true });
+                if (switchHereCancelReq) break;
+                const c = check && check.control;
+                if (c && (!c.running || c.ownerDeviceId !== remoteOwner.deviceId) && (!c.command || c.command.action !== 'stop')) break;
+            }
+            if (switchHereCancelReq) {
+                setAct('Stopped', 'Cancelled switch.', 'stopped');
+                return;
+            }
+
+            // 3. Pull & merge latest synced data cleanly, then claim & start here
+            await syncDataOnly();
+            const claimRes = await claimCloudControl();
+            if (!claimRes || !claimRes.ok) {
+                throw new Error((claimRes && claimRes.error) || 'Failed to claim cloud control');
+            }
+            switchingHereInProgress = false;
+            setWanted(true);
+            launchFarm(false, { skipRemoteCheck: true, alreadyClaimed: true });
+        } catch (e) {
+            setWanted(false);
+            setAct('Switch failed', e.message || String(e), 'error');
+            say(`Switch failed: ${e.message || String(e)}`, 'e');
+        } finally {
+            switchingHereInProgress = false;
+            switchHereCancelReq = false;
+            paint();
+        }
+    }
 
     R('remDevSel').addEventListener('change', e => {
         cloudMeta.selectedRemoteId = e.target.value;
@@ -3550,9 +3596,18 @@
         paint();
     });
 
+    R('remTakeover').addEventListener('click', () => {
+        if (switchingHereInProgress) {
+            switchHereCancelReq = true;
+            paint();
+            return;
+        }
+        switchToHereFromRemote();
+    });
+
     R('remBtn').addEventListener('click', async () => {
         const target = getTargetRemoteDevice();
-        if (!target || remoteCmdBusy) return;
+        if (!target || remoteCmdBusy || switchingHereInProgress) return;
         const remoteOwner = getRemoteOwnerInfo();
         if (state.on) {
             switchPendingTarget = target;
@@ -3584,6 +3639,7 @@
         const remBox = R('remBox');
         const remInfo = R('remInfo');
         const remDevSel = R('remDevSel');
+        const remTakeover = R('remTakeover');
         const remBtn = R('remBtn');
         const remoteOwner = getRemoteOwnerInfo();
         const others = getKnownOtherDevices();
@@ -3591,11 +3647,11 @@
 
         if (cloudBadge && cloudInfo) {
             if (!isCloudConfigured()) {
-                cloudBadge.textContent = cloudCfg.token ? 'Need Gist ID' : 'Off';
+                cloudBadge.textContent = 'Off';
                 cloudBadge.style.color = '#9da1bd';
                 cloudInfo.textContent = cloudMeta.lastError
                     ? `Error: ${cloudMeta.lastError}`
-                    : 'Use the same GitHub Token & Gist ID on Laptop and Mobile.';
+                    : 'Paste the same Firebase Realtime DB URL on Laptop and Mobile.';
             } else {
                 const ago = cloudMeta.lastSyncAt ? `${Math.max(0, Math.round((Date.now() - cloudMeta.lastSyncAt) / 1000))}s ago` : 'Pending';
                 const names = [cloudCfg.deviceName, ...others.map(d => d.name)].join(', ');
@@ -3603,9 +3659,10 @@
                 cloudBadge.style.color = cloudMeta.lastError ? '#ff8a8a' : '#7ef2a6';
                 cloudInfo.textContent = cloudMeta.lastError
                     ? `Error: ${cloudMeta.lastError}`
-                    : `Devices: ${names} · Active: ${state.on ? cloudCfg.deviceName : (remoteOwner ? remoteOwner.name : 'None')}`;
+                    : `Devices: ${names} · Running: ${state.on ? cloudCfg.deviceName : (remoteOwner ? remoteOwner.name : 'None')}`;
             }
         }
+        if (cloudSyncOnlyBtn) cloudSyncOnlyBtn.disabled = !isCloudConfigured() || switchingHereInProgress;
 
         if (!remBox) return;
         const showRem = isCloudConfigured() || Boolean(cloudMeta.lastError);
@@ -3616,13 +3673,13 @@
             remInfo.textContent = `Sync err: ${cloudMeta.lastError}`;
             remInfo.style.color = '#ff9898';
         } else if (state.on) {
-            remInfo.textContent = `Sync on · Running here (${cloudCfg.deviceName})`;
+            remInfo.textContent = `Firebase · Running here (${cloudCfg.deviceName})`;
             remInfo.style.color = '#7ef2a6';
         } else if (remoteOwner) {
-            remInfo.textContent = `Active on ${remoteOwner.name} (${Math.max(0, Math.round(remoteOwner.age / 1000))}s ago)`;
+            remInfo.textContent = `Already running on ${remoteOwner.name} (${Math.max(0, Math.round(remoteOwner.age / 1000))}s ago)`;
             remInfo.style.color = '#FFD369';
         } else {
-            remInfo.textContent = others.length ? `Synced (${cloudCfg.deviceName}) · Ready` : `Synced (${cloudCfg.deviceName}) · Open on 2nd device`;
+            remInfo.textContent = others.length ? `Firebase (${cloudCfg.deviceName}) · Ready` : `Firebase (${cloudCfg.deviceName}) · Open on 2nd device`;
             remInfo.style.color = '#b7bad4';
         }
 
@@ -3639,12 +3696,23 @@
             remDevSel.hidden = true;
         }
 
+        if (remTakeover) {
+            const showTakeover = isCloudConfigured() && !state.on && Boolean(remoteOwner);
+            remTakeover.hidden = !showTakeover;
+            if (showTakeover) {
+                remTakeover.disabled = remoteCmdBusy;
+                remTakeover.textContent = switchingHereInProgress
+                    ? `Switching from ${remoteOwner.name}… (tap to cancel)`
+                    : `⚡ Stop ${remoteOwner.name}, Sync & Start Here`;
+            }
+        }
+
         if (!target || !isCloudConfigured()) {
             remBtn.hidden = true;
             return;
         }
         remBtn.hidden = false;
-        remBtn.disabled = Boolean(switchPendingTarget || remoteCmdBusy);
+        remBtn.disabled = Boolean(switchPendingTarget || remoteCmdBusy || switchingHereInProgress);
         if (switchPendingTarget) {
             remBtn.className = 'ds-btn';
             remBtn.textContent = `Switching to ${switchPendingTarget.name}…`;
@@ -3665,11 +3733,21 @@
 
     function paint() {
         const remoteOwner = getRemoteOwnerInfo();
-        const remoteRs = (!state.on && !isWanted() && remoteOwner && cloudMeta.remoteStatus && cloudMeta.remoteStatus.deviceId === remoteOwner.deviceId && (state.status === 'idle' || state.status === 'stopped' || state.status === 'done'))
+        const remoteRs = (!state.on && !isWanted() && !switchingHereInProgress && remoteOwner && cloudMeta.remoteStatus && cloudMeta.remoteStatus.deviceId === remoteOwner.deviceId && (state.status === 'idle' || state.status === 'stopped' || state.status === 'done' || state.status === 'remote_active'))
             ? cloudMeta.remoteStatus
             : null;
-        const effectiveStatus = remoteRs ? 'running' : state.status;
-        const stateLabels = { idle: 'Idle', running: remoteRs ? `On ${remoteOwner.name}` : 'Running', waiting: 'Watching', stopped: 'Stopped', error: 'Needs you', done: 'Finished' };
+        const effectiveStatus = state.status === 'remote_active'
+            ? (remoteOwner ? 'remote_active' : 'stopped')
+            : (remoteRs ? 'running' : state.status);
+        const stateLabels = {
+            idle: 'Idle',
+            running: remoteRs ? `On ${remoteOwner.name}` : 'Running',
+            waiting: 'Watching',
+            remote_active: remoteOwner ? `On ${remoteOwner.name}` : 'Remote Active',
+            stopped: 'Stopped',
+            error: 'Needs you',
+            done: 'Finished'
+        };
         const stEl = R('state');
         stEl.textContent = stateLabels[effectiveStatus] || effectiveStatus;
         stEl.dataset.s = effectiveStatus;
@@ -3688,17 +3766,24 @@
         R('expWrap').title = liveRes.expCur !== null && liveRes.expMax
             ? `EXP${liveRes.level ? ' LV ' + liveRes.level : ''}: ${short(liveRes.expCur)} / ${short(liveRes.expMax)} (${expPct.toFixed(1)}%)`
             : (liveRes.expPct !== null ? `EXP: ${expPct.toFixed(1)}%` : 'EXP: —');
-        R('act').textContent = remoteRs ? `[${remoteOwner.name}] ${remoteRs.act || 'Running…'}` : state.act;
-        R('sub').textContent = remoteRs ? (remoteRs.sub || '') : (state.sub || '');
+        if (state.status === 'remote_active' && remoteOwner) {
+            R('act').textContent = `Already running on ${remoteOwner.name}`;
+            R('sub').textContent = remoteRs ? `[${remoteOwner.name}] ${remoteRs.act || 'Running…'}` : `Use "Stop ${remoteOwner.name}, Sync & Start Here" below to switch.`;
+        } else {
+            R('act').textContent = remoteRs ? `[${remoteOwner.name}] ${remoteRs.act || 'Running…'}` : state.act;
+            R('sub').textContent = remoteRs ? (remoteRs.sub || '') : (state.sub || '');
+        }
 
         const go = R('go');
         const otherTabBusy = isAnotherTabFarmingLocally();
-        const activeOrQueued = state.on || isWanted() || otherTabBusy;
+        const activeOrQueued = state.on || (isWanted() && !switchingHereInProgress) || otherTabBusy;
         go.className = 'ds-go' + (activeOrQueued ? ' stop' : '');
-        go.disabled = (state.on && state.stopReq) || (otherTabBusy && !isWanted());
+        go.disabled = (state.on && state.stopReq) || (otherTabBusy && !isWanted()) || switchingHereInProgress;
         go.textContent = state.on
             ? (state.stopReq ? 'Stopping…' : '■ Stop')
-            : (isWanted() ? (otherTabBusy ? '■ Stop (other tab)' : '■ Stop (queued)') : (remoteOwner ? `⚡ Take Over from ${remoteOwner.name} & Start` : '▶ Start Olympus farm'));
+            : (isWanted() && !switchingHereInProgress
+                ? (otherTabBusy ? '■ Stop (other tab)' : '■ Stop (queued)')
+                : (remoteOwner ? `Already running on ${remoteOwner.name}` : '▶ Start Olympus farm'));
 
         R('sC').textContent = fmt(state.run.cleared);
         R('sH').textContent = fmt(state.run.hits);
@@ -3942,6 +4027,7 @@
             out.push({
                 id,
                 name: nm,
+                wave: w.wave,
                 dmg: parseInt(String(c.dataset.userdmg || '0').replace(/,/g, ''), 10) || 0,
                 joined,
                 alive: !down && hasAction,
@@ -4052,8 +4138,9 @@
                     }
                 }
             }
+            const stamMatch = sp.textContent.replace(/,/g, '').match(/\d+/);
             return {
-                stamina: parseInt(sp.textContent.replace(/\D/g, ''), 10) || 0,
+                stamina: stamMatch ? parseInt(stamMatch[0], 10) : 0,
                 level: parseInt(lv.textContent.replace(/\D/g, ''), 10) || 0,
                 curXp,
                 maxXp,
@@ -4069,22 +4156,110 @@
     const lootRetryAt = new Map();
     const canLootCard = c => c.down && (c.dmg > 0 || c.lootable) && !lootedIds.has(c.id) && !(lootRetryAt.get(c.id) > Date.now());
 
-    async function lootMonster(c, uid) {
+    function loadLootExp() {
+        const raw = loadJSON(LOOT_EXP_KEY, {});
+        return {
+            byMonster: raw.byMonster && typeof raw.byMonster === 'object' ? raw.byMonster : {},
+            byWave: raw.byWave && typeof raw.byWave === 'object' ? raw.byWave : {},
+            global: Number(raw.global) || 0
+        };
+    }
+
+    let lootExpCache = loadLootExp();
+    const saveLootExp = () => saveJSON(LOOT_EXP_KEY, lootExpCache);
+
+    function recordLootExp(card, expGain) {
+        const val = Math.round(Number(expGain) || 0);
+        if (!(val > 0)) return;
+        if (card && card.name) lootExpCache.byMonster[card.name] = val;
+        if (card && card.wave) lootExpCache.byWave[String(card.wave)] = val;
+        lootExpCache.global = val;
+        saveLootExp();
+    }
+
+    function estimateLootExp(card) {
+        if (card && card.name && lootExpCache.byMonster[card.name] > 0) return lootExpCache.byMonster[card.name];
+        if (card && card.wave && lootExpCache.byWave[String(card.wave)] > 0) return lootExpCache.byWave[String(card.wave)];
+        return lootExpCache.global > 0 ? lootExpCache.global : 0;
+    }
+
+    function parseLootExp(r) {
+        if (!r || typeof r !== 'object') return 0;
+        const direct = [r.exp_gained, r.gained_exp, r.xp_gained, r.exp_reward, r.reward_exp, r.exp, r.xp];
+        for (const v of direct) {
+            const n = parseInt(String(v == null ? '' : v).replace(/,/g, ''), 10);
+            if (Number.isFinite(n) && n > 0) return n;
+        }
+        const msg = String(r.message || r.msg || r._raw || '');
+        const m = msg.replace(/,/g, '').match(/\+?\s*(\d+)\s*(?:exp|xp)\b/i);
+        return m ? parseInt(m[1], 10) : 0;
+    }
+
+    function calcXpDelta(before, after) {
+        if (!before || !after || before.curXp === null || after.curXp === null) return 0;
+        if (after.level === before.level) return Math.max(0, after.curXp - before.curXp);
+        if (after.level > before.level && before.maxXp > 0) return Math.max(0, (before.maxXp - before.curXp) + after.curXp);
+        return 0;
+    }
+
+    async function lootMonster(c, uid, opts = {}) {
         const r = await postJson('/loot.php', { monster_id: c.id, user_id: uid, instance_id: '0' });
         if (r.status === 'success') {
             lootedIds.add(c.id);
+            const directExp = parseLootExp(r);
+            if (directExp > 0) recordLootExp(c, directExp);
             state.run.looted++;
-            saveRunStats();
-            say(`Looted ${pretty(c.name)} (#${c.id}).`, 'g');
-            refreshResources(false);
-            paint();
-            return true;
+            if (!opts.deferSave) saveRunStats();
+            if (!opts.quiet) {
+                say(`Looted ${pretty(c.name)} (#${c.id})${directExp > 0 ? ` (+${short(directExp)} EXP)` : ''}.`, 'g');
+            }
+            if (!opts.skipResRefresh) refreshResources(false);
+            if (!opts.deferSave) paint();
+            return { ok: true, exp: directExp };
         }
         const why = String(r.message || r.status || r._raw || 'no reward');
         if (/already|looted/i.test(why)) lootedIds.add(c.id);
         else lootRetryAt.set(c.id, Date.now() + 600000);
-        say(`Loot ${pretty(c.name)} (#${c.id}): ${why.slice(0, 80)}`);
-        return false;
+        if (!opts.quiet) say(`Loot ${pretty(c.name)} (#${c.id}): ${why.slice(0, 80)}`);
+        return { ok: false, exp: 0 };
+    }
+
+    async function scanDownedWaves(targetWaves) {
+        const corpses = [];
+        await hideDead(false);
+        try {
+            const perWave = await Promise.all(targetWaves.map(w => readWave(w).catch(() => [])));
+            perWave.forEach(list => list.forEach(c => { if (canLootCard(c)) corpses.push(c); }));
+        } finally {
+            await hideDead(true);
+        }
+        corpses.sort((a, b) => a.expire - b.expire);
+        return corpses;
+    }
+
+    async function lootBatchParallel(cards, uid, concurrency = 8) {
+        let okCount = 0;
+        let expSum = 0;
+        for (let i = 0; i < cards.length; i += concurrency) {
+            halt();
+            const chunk = cards.slice(i, i + concurrency);
+            const settled = await Promise.all(
+                chunk.map(c => lootMonster(c, uid, { quiet: true, skipResRefresh: true, deferSave: true }).catch(() => ({ ok: false, exp: 0 })))
+            );
+            settled.forEach(res => {
+                if (res && res.ok) {
+                    okCount++;
+                    expSum += res.exp || 0;
+                }
+            });
+            if (i + concurrency < cards.length) await nap(100);
+        }
+        if (okCount > 0) {
+            saveRunStats();
+            refreshResources(true);
+            paint();
+        }
+        return { okCount, expSum };
     }
 
     const getOrderedWaves = () => normalizeWaveOrder(cfg.waveOrder).map(k => waveMap[k]).filter(Boolean);
@@ -4092,59 +4267,125 @@
 
     async function lootDownedWaves(activeWaves, uid) {
         const targetWaves = cfg.lootScope === 'all' ? getOrderedWaves() : activeWaves;
-        let count = 0;
-        await hideDead(false);
-        try {
-            for (const w of targetWaves) {
-                halt();
-                for (const c of (await readWave(w)).filter(canLootCard)) {
-                    if (await lootMonster(c, uid)) count++;
-                    await nap(450);
-                }
-            }
-        } finally {
-            await hideDead(true);
+        const corpses = await scanDownedWaves(targetWaves);
+        if (!corpses.length) return 0;
+        setAct('Multi-looting', `Looting ${corpses.length} downed monster${corpses.length === 1 ? '' : 's'}…`);
+        const { okCount, expSum } = await lootBatchParallel(corpses, uid, 8);
+        if (okCount > 0) {
+            say(`Multi-looted ${okCount}/${corpses.length} bodies${expSum > 0 ? ` (+${short(expSum)} EXP)` : ''}.`, 'g');
         }
-        return count;
+        return okCount;
     }
 
     async function lootForStamina(activeWaves, uid) {
         const targetWaves = cfg.lootScope === 'all' ? getOrderedWaves() : activeWaves;
-        const before = await readStats();
-        if (before && before.expLeftPct !== null && before.expLeftPct > cfg.lootExpLeftPct) {
-            say(`EXP left ${before.expLeftPct.toFixed(1)}% (${short(before.expLeft)} / ${short(before.maxXp)}) > ${cfg.lootExpLeftPct}% threshold — drinking potion instead.`);
+        let curStats = await readStats();
+        if (curStats && curStats.expLeftPct !== null && curStats.expLeftPct > cfg.lootExpLeftPct) {
+            say(`EXP left ${curStats.expLeftPct.toFixed(1)}% (${short(curStats.expLeft)} / ${short(curStats.maxXp)}) > ${cfg.lootExpLeftPct}% threshold — drinking potion instead.`);
             return false;
         }
-        if (before && before.expLeftPct !== null) {
-            say(`EXP left ${before.expLeftPct.toFixed(1)}% (${short(before.expLeft)} / ${short(before.maxXp)}) <= ${cfg.lootExpLeftPct}% — looting downed monsters for rank-up.`);
+        if (curStats && curStats.expLeftPct !== null) {
+            say(`EXP left ${curStats.expLeftPct.toFixed(1)}% (${short(curStats.expLeft)} / ${short(curStats.maxXp)}) <= ${cfg.lootExpLeftPct}% — calculating multi-loot for rank-up.`);
         }
-        const corpses = [];
-        await hideDead(false);
-        try {
-            for (const w of targetWaves) {
-                halt();
-                for (const c of await readWave(w)) if (canLootCard(c)) corpses.push(c);
-            }
-        } finally {
-            await hideDead(true);
-        }
+        const corpses = await scanDownedWaves(targetWaves);
         if (!corpses.length) return false;
-        corpses.sort((a, b) => a.expire - b.expire);
-        setAct('Out of stamina', `Looting ${corpses.length} downed monster${corpses.length === 1 ? '' : 's'}…`);
+
+        const startLevel = curStats ? curStats.level : 0;
+        let expNeeded = curStats && curStats.expLeft !== null ? curStats.expLeft : null;
         let lootedNow = 0;
-        for (const c of corpses) {
+
+        while (corpses.length > 0) {
             halt();
-            if (!(await lootMonster(c, uid))) continue;
-            lootedNow++;
-            await nap(500);
-            const after = await readStats();
-            if (before && after && after.level > before.level) {
-                say(`Level ${before.level} → ${after.level} from looting!`, 'g');
-                return true;
+            if (curStats && curStats.stamina > 0) return true;
+            if (curStats && startLevel > 0 && curStats.level > startLevel) return true;
+
+            const est = estimateLootExp(corpses[0]);
+            // If EXP per body is unknown yet and we know how much EXP is left, probe 1 body to measure exact EXP
+            if (!(est > 0) && expNeeded !== null && expNeeded > 0) {
+                const probeCard = corpses.shift();
+                setAct('Multi-looting', `Probing 1 ${pretty(probeCard.name)} to measure EXP/body…`);
+                const probeRes = await lootMonster(probeCard, uid, { quiet: true, skipResRefresh: true });
+                if (!probeRes.ok) continue;
+                lootedNow++;
+                await nap(150);
+                const afterProbe = await readStats();
+                const delta = probeRes.exp > 0 ? probeRes.exp : calcXpDelta(curStats, afterProbe);
+                if (delta > 0) {
+                    recordLootExp(probeCard, delta);
+                    say(`Measured ~${short(delta)} EXP per ${pretty(probeCard.name)} loot.`, '');
+                }
+                if (afterProbe) {
+                    curStats = afterProbe;
+                    expNeeded = afterProbe.expLeft;
+                    if ((startLevel > 0 && afterProbe.level > startLevel) || afterProbe.stamina > 0) {
+                        if (afterProbe.level > startLevel) say(`Level ${startLevel} → ${afterProbe.level} from looting!`, 'g');
+                        return true;
+                    }
+                }
+                if (!(delta > 0)) {
+                    // Server did not expose EXP delta; loot a small fast batch
+                    const fallback = corpses.splice(0, Math.min(5, corpses.length));
+                    if (!fallback.length) break;
+                    const fbRes = await lootBatchParallel(fallback, uid, 5);
+                    lootedNow += fbRes.okCount;
+                    await nap(150);
+                    const afterFb = await readStats();
+                    if (afterFb) {
+                        curStats = afterFb;
+                        expNeeded = afterFb.expLeft;
+                        if ((startLevel > 0 && afterFb.level > startLevel) || afterFb.stamina > 0) {
+                            if (afterFb.level > startLevel) say(`Level ${startLevel} → ${afterFb.level} from multi-looting!`, 'g');
+                            return true;
+                        }
+                    }
+                }
+                continue;
             }
-            if (after && after.stamina > 0) return true;
+
+            // Compute exact number of corpses needed to reach level-up EXP
+            let needCount = corpses.length;
+            if (expNeeded !== null && expNeeded > 0 && est > 0) {
+                let acc = 0;
+                needCount = 0;
+                for (const c of corpses) {
+                    acc += estimateLootExp(c) || est;
+                    needCount++;
+                    if (acc >= expNeeded) break;
+                }
+            } else if (expNeeded === null) {
+                needCount = Math.min(8, corpses.length);
+            }
+
+            const batch = corpses.splice(0, Math.max(1, needCount));
+            setAct('Multi-looting', `Looting ${batch.length} bodies at once${expNeeded ? ` (need ${short(expNeeded)} EXP, ~${short(est)}/body)` : ''}…`);
+            const prevStats = curStats;
+            const { okCount, expSum } = await lootBatchParallel(batch, uid, 8);
+            lootedNow += okCount;
+            if (!okCount) continue;
+
+            await nap(150);
+            const after = await readStats();
+            const gained = expSum > 0 ? expSum : calcXpDelta(prevStats, after);
+            if (gained > 0 && okCount > 0) {
+                const perBody = Math.round(gained / okCount);
+                if (perBody > 0) recordLootExp(batch[0], perBody);
+            }
+            say(`Multi-looted ${okCount} ${okCount === 1 ? 'body' : 'bodies'}${gained > 0 ? ` (+${short(gained)} EXP)` : ''}.`, 'g');
+
+            if (after) {
+                curStats = after;
+                expNeeded = after.expLeft;
+                if (startLevel > 0 && after.level > startLevel) {
+                    say(`Level ${startLevel} → ${after.level} from multi-looting ${lootedNow} bodies!`, 'g');
+                    return true;
+                }
+                if (after.stamina > 0) return true;
+                if (expNeeded === 0) break;
+            } else {
+                break;
+            }
         }
-        return !before && lootedNow > 0;
+        return !curStats && lootedNow > 0;
     }
 
     const num0 = v => {
@@ -4221,7 +4462,9 @@
                 await nap(1000);
                 continue;
             }
-            if (only && /stamina|energy|exhaust|too tired/.test(low)) return { noStamina: true };
+            if (/stamina|energy|exhaust|too tired/.test(low)) {
+                return only ? { noStamina: true } : null;
+            }
             const total = num0(j.totaldmgdealt);
             if (j.status === 'error' || (j.status !== 'success' && total === null)) {
                 state.run.csOff = true;
@@ -4556,7 +4799,7 @@
         paint();
 
         try {
-            if (isCloudConfigured()) {
+            if (isCloudConfigured() && !opts.alreadyClaimed) {
                 await claimCloudControl();
             }
             await syncRouletteState(roulette.lastRats === null);
@@ -4603,49 +4846,36 @@
     }
 
     let lockPending = false;
-    function launchFarm(isResume = false, opts = {}) {
+    async function launchFarm(isResume = false, opts = {}) {
         if (state.on || lockPending) return;
         if (isAnotherTabFarmingLocally()) {
             setAct('Running in another tab', 'Only one tab per device can farm at once.', 'waiting');
             paint();
             return;
         }
-        const runWithCloudCheck = async () => {
+        if (isCloudConfigured() && !opts.skipRemoteCheck && !opts.skipTakeoverWait) {
+            lockPending = true;
+            setAct(isResume ? 'Checking sync…' : 'Syncing…', 'Checking remote device status…', 'waiting');
+            await syncCloud({ pushLocal: false, immediate: true, skipStopCheck: true });
+            lockPending = false;
+            if (!isWanted() || state.on) {
+                if (!state.on) setAct('Stopped', '', 'stopped');
+                return;
+            }
+            const remoteOwner = getRemoteOwnerInfo();
+            if (remoteOwner) {
+                setWanted(false);
+                setAct(`Already running on ${remoteOwner.name}`, `Use "Stop ${remoteOwner.name}, Sync & Start Here" below to switch.`, 'remote_active');
+                say(isResume ? `Auto-resume paused: already running on ${remoteOwner.name}.` : `Already running on ${remoteOwner.name}.`, 'e');
+                return;
+            }
+        }
+        const runLocked = async () => {
             if (!tryAcquireLease(LOCAL_FARM_LOCK_KEY, TAB_FARM_TTL_MS, false)) {
                 setAct('Running in another tab', 'Another tab already holds the farm lock.', 'waiting');
                 return;
             }
             try {
-                if (isCloudConfigured() && !opts.skipTakeoverWait) {
-                    setAct(isResume ? 'Checking sync…' : 'Syncing…', 'Checking remote device status…', 'waiting');
-                    await syncCloud({ pushLocal: false, immediate: true });
-                    if (!isWanted() || state.on) {
-                        if (!state.on) setAct('Stopped', '', 'stopped');
-                        return;
-                    }
-                    const remoteOwner = getRemoteOwnerInfo();
-                    if (remoteOwner) {
-                        if (isResume) {
-                            setWanted(false);
-                            setAct('Stopped', `Taken over by ${remoteOwner.name}.`, 'stopped');
-                            say(`Stopped resume: ${remoteOwner.name} is active.`, 'e');
-                            return;
-                        }
-                        setAct('Taking over…', `Stopping ${remoteOwner.name} before starting here…`, 'waiting');
-                        say(`Taking over from ${remoteOwner.name}…`);
-                        await claimCloudControl();
-                        const waitEnd = Date.now() + 5500;
-                        while (Date.now() < waitEnd && isWanted()) {
-                            tryAcquireLease(LOCAL_FARM_LOCK_KEY, TAB_FARM_TTL_MS, true);
-                            await sleep(300);
-                        }
-                        if (!isWanted() || state.on) {
-                            await releaseCloudControl();
-                            if (!state.on) setAct('Stopped', '', 'stopped');
-                            return;
-                        }
-                    }
-                }
                 if (!isWanted() || state.on) {
                     if (!state.on) setAct('Stopped', '', 'stopped');
                     return;
@@ -4665,12 +4895,13 @@
                     if (!state.on) setAct('Stopped', '', 'stopped');
                     return;
                 }
-                await runWithCloudCheck();
+                await runLocked();
             }).catch(() => {
                 lockPending = false;
+                runLocked();
             });
         } else {
-            runWithCloudCheck();
+            runLocked();
         }
     }
 
@@ -4703,7 +4934,7 @@
         if (!isOpen || activeTab !== 'fight') return;
         const resInfo = readResourcesFromDoc(document);
         if (resInfo && resInfo.changed) paint();
-        else if (!liveRes.hasDomHpMana && !state.on) refreshResources(false);
+        else if (!state.on && !getRemoteOwnerInfo()) refreshResources(false);
     }, 2000);
     if (roulette.lastRats === null || /event_page\.php/i.test(location.pathname)) {
         syncRouletteState(false);
