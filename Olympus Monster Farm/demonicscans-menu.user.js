@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DemonicScans Olympus Monster Farm
 // @namespace    https://demonicscans.org/
-// @version      2.1.0
+// @version      2.2.0
 // @description  Draggable mobile/desktop menu for automated Olympus regular monster fights with cross-device sync and remote control
 // @author       Sandeep1042
 // @match        https://demonicscans.org/*
@@ -230,6 +230,37 @@
     class Halt extends Error {}
     class Needs extends Error {}
 
+    const SEVEN_DAYS_MS = 7 * 86400000;
+    function prune7dHistory(arr, now = Date.now()) {
+        const cutoff = now - SEVEN_DAYS_MS;
+        return (Array.isArray(arr) ? arr : [])
+            .filter(x => x && Number(x.ts) >= cutoff)
+            .sort((a, b) => Number(b.ts) - Number(a.ts))
+            .slice(0, 30);
+    }
+
+    function unionHistory7d(a, b, now = Date.now()) {
+        const byId = new Map();
+        [...(Array.isArray(a) ? a : []), ...(Array.isArray(b) ? b : [])].forEach(item => {
+            if (!item || !item.ts) return;
+            const key = item.id || item.ts;
+            if (!byId.has(key)) byId.set(key, item);
+        });
+        return prune7dHistory(Array.from(byId.values()), now);
+    }
+
+    function pruneDaily7d(dailyMap) {
+        const out = {};
+        const todayMs = Date.parse(getTodayKey() + 'T00:00:00Z');
+        Object.entries(dailyMap || {}).forEach(([k, v]) => {
+            const dMs = Date.parse(k + 'T00:00:00Z');
+            if (Number.isFinite(dMs) && Number.isFinite(todayMs) && (todayMs - dMs) < SEVEN_DAYS_MS && (todayMs - dMs) >= -86400000) {
+                out[k] = v;
+            }
+        });
+        return out;
+    }
+
     const DEFAULT_RUN = {
         cleared: 0,
         kills: 0,
@@ -242,6 +273,7 @@
         looted: 0,
         potionsByType: {},
         killsByMonster: {},
+        history: [],
         csOff: false,
         updatedAt: 0,
         resetAt: 0
@@ -251,6 +283,7 @@
         const s = loadJSON(STATS_KEY, DEFAULT_RUN);
         s.potionsByType = { ...(s.potionsByType || {}) };
         s.killsByMonster = { ...(s.killsByMonster || {}) };
+        s.history = prune7dHistory(s.history);
         s.csOff = false;
         s.updatedAt = Number(s.updatedAt) || 0;
         s.resetAt = Number(s.resetAt) || 0;
@@ -300,10 +333,31 @@
 
     const resetRunStats = () => {
         const now = Date.now();
+        const prevHist = prune7dHistory(state.run.history, now);
+        const hasData = (state.run.kills || 0) > 0 || (state.run.cleared || 0) > 0
+            || (state.run.looted || 0) > 0 || (state.run.levelUps || 0) > 0
+            || (state.run.hits || 0) > 0 || (state.run.potions || 0) > 0
+            || (state.run.dmg || 0) > 0;
+        if (hasData) {
+            prevHist.unshift({
+                id: now,
+                ts: now,
+                dateKey: getTodayKey(),
+                time: clock(),
+                kills: state.run.kills || 0,
+                cleared: state.run.cleared || 0,
+                looted: state.run.looted || 0,
+                levelUps: state.run.levelUps || 0,
+                hits: state.run.hits || 0,
+                potions: state.run.potions || 0,
+                dmg: state.run.dmg || 0
+            });
+        }
         state.run = {
             ...DEFAULT_RUN,
             potionsByType: {},
             killsByMonster: {},
+            history: prune7dHistory(prevHist, now),
             updatedAt: now,
             resetAt: now
         };
@@ -351,6 +405,7 @@
         itemNames: { [LSP_ITEM_ID]: 'Large Stamina Potion', [ASP_ITEM_ID]: 'Adventurer Stamina Potion' },
         daily: {},
         potionLog: [],
+        history: [],
         activeBatchId: null,
         updatedAt: 0,
         resetAt: 0
@@ -358,9 +413,10 @@
 
     function loadRoulette() {
         const r = loadJSON(ROULETTE_KEY, DEFAULT_ROULETTE);
-        r.daily = { ...(r.daily || {}) };
+        r.daily = pruneDaily7d(r.daily);
         r.itemNames = { ...DEFAULT_ROULETTE.itemNames, ...(r.itemNames || {}) };
         r.potionLog = Array.isArray(r.potionLog) ? r.potionLog.slice(0, 40) : [];
+        r.history = prune7dHistory(r.history);
         r.updatedAt = Number(r.updatedAt) || 0;
         r.resetAt = Number(r.resetAt) || 0;
         return r;
@@ -387,12 +443,13 @@
     }
 
     function ensureDailyBucket(dateKey = getTodayKey()) {
+        roulette.daily = pruneDaily7d(roulette.daily);
         if (!roulette.daily[dateKey]) {
-            roulette.daily[dateKey] = { ratsEarned: 0, stamPotions: 0, levelUps: 0, ratsFromPotions: 0, ratsFromLevelUps: 0, spins: 0, lspWon: 0, aspWon: 0 };
+            roulette.daily[dateKey] = { ratsEarned: 0, stamPotions: 0, levelUps: 0, ratsFromPotions: 0, ratsFromLevelUps: 0, spins: 0, lspWon: 0, aspWon: 0, rewards: {} };
         }
-        // Keep last 14 days only
-        const keys = Object.keys(roulette.daily).sort();
-        while (keys.length > 14) delete roulette.daily[keys.shift()];
+        if (!roulette.daily[dateKey].rewards || typeof roulette.daily[dateKey].rewards !== 'object') {
+            roulette.daily[dateKey].rewards = {};
+        }
         return roulette.daily[dateKey];
     }
 
@@ -408,6 +465,12 @@
         if (j.config && j.config.items && typeof j.config.items === 'object') {
             Object.entries(j.config.items).forEach(([id, info]) => {
                 if (info && info.name) roulette.itemNames[id] = String(info.name);
+            });
+        }
+        if (Array.isArray(j.rewards)) {
+            j.rewards.forEach(item => {
+                const rid = item && (item.item_id ?? item.id);
+                if (rid != null && item.name) roulette.itemNames[rid] = String(item.name);
             });
         }
         if (j.odds) {
@@ -464,9 +527,13 @@
             today.aspWon += asp;
 
             const counts = {};
-            j.result.forEach(id => {
-                const nm = roulette.itemNames[id] || `Item #${id}`;
+            if (!today.rewards || typeof today.rewards !== 'object') today.rewards = {};
+            j.result.forEach(entry => {
+                const id = entry && typeof entry === 'object' ? (entry.item_id ?? entry.id) : entry;
+                const rawNm = entry && typeof entry === 'object' && entry.name ? String(entry.name) : '';
+                const nm = rawNm || (id != null ? roulette.itemNames[id] : '') || (id != null ? `Item #${id}` : 'Reward');
                 counts[nm] = (counts[nm] || 0) + 1;
+                today.rewards[nm] = (today.rewards[nm] || 0) + 1;
             });
             roulette.lastRollText = Object.entries(counts).map(([n, c]) => `${c}× ${n}`).join(', ');
             if (roulette.lastRats !== null && Number.isFinite(newRats)) {
@@ -574,32 +641,153 @@
         }, 1200);
     }
 
-    async function spinRoulette(qty = 1) {
-        const info = await syncRouletteState(true);
-        if (!info || !info.ok || !info.csrf || !info.state) {
-            say('Could not load event roulette state.', 'e');
+    const autoRoll = {
+        on: false,
+        stopReq: false,
+        target: 0,
+        done: 0,
+        spent: 0,
+        status: '',
+        counts: {}
+    };
+
+    function recordAutoRollWins(resultArr) {
+        if (!Array.isArray(resultArr)) return;
+        resultArr.forEach(entry => {
+            const id = entry && typeof entry === 'object' ? (entry.item_id ?? entry.id) : entry;
+            const rawName = entry && typeof entry === 'object' && entry.name ? String(entry.name) : '';
+            const name = rawName || (id != null ? roulette.itemNames[id] : '') || (id != null ? `Item #${id}` : 'Reward');
+            autoRoll.counts[name] = (autoRoll.counts[name] || 0) + 1;
+        });
+    }
+
+    function stopAutoRoll() {
+        if (!autoRoll.on) return;
+        autoRoll.stopReq = true;
+        autoRoll.status = 'Stopping…';
+        paintRoulette();
+    }
+
+    async function startAutoRoll(requestedRolls) {
+        if (autoRoll.on) {
+            stopAutoRoll();
             return;
         }
-        const body = new URLSearchParams({
-            csrf: info.csrf,
-            version: String(info.state.v),
-            action: 'rat'
-        });
-        if (qty > 1) body.set('quantity', String(qty));
-        const res = await rawFetch(EVENT_WHEEL_URL, {
-            method: 'POST',
-            credentials: 'same-origin',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: body.toString()
-        });
-        const j = await res.json();
-        if (!j || !j.ok) {
-            say(`Roulette roll failed: ${(j && j.message) || 'unknown error'}`, 'e');
+        const totalTarget = Math.max(1, Math.floor(Number(requestedRolls) || 0));
+        if (!totalTarget) {
+            say('Enter how many roulette rolls to run (at least 1).', 'e');
             return;
         }
-        handleWheelPayload(j, true);
-        say(`Roulette (${qty}x): ${roulette.lastRollText}`, 'g');
-        paint();
+
+        autoRoll.on = true;
+        autoRoll.stopReq = false;
+        autoRoll.target = totalTarget;
+        autoRoll.done = 0;
+        autoRoll.spent = 0;
+        autoRoll.counts = {};
+        autoRoll.status = 'Syncing wheel state…';
+        paintRoulette();
+
+        try {
+            let info = await syncRouletteState(true);
+            if (!info || !info.ok || !info.csrf || !info.state) {
+                autoRoll.status = 'Could not load event roulette state.';
+                say(autoRoll.status, 'e');
+                return;
+            }
+            let curCsrf = info.csrf;
+            let curVer = info.state.v;
+            let curRats = Number(info.state.rats);
+            let price = roulette.price || 1;
+            let staleRetries = 0;
+
+            while (autoRoll.done < autoRoll.target && !autoRoll.stopReq) {
+                if (Number.isFinite(curRats) && curRats < price) {
+                    autoRoll.status = `Out of rats after ${fmt(autoRoll.done)} roll${autoRoll.done === 1 ? '' : 's'}.`;
+                    break;
+                }
+                const remaining = autoRoll.target - autoRoll.done;
+                const canTen = remaining >= 10 && (!Number.isFinite(curRats) || curRats >= price * 10);
+                const batch = canTen ? 10 : 1;
+
+                const body = new URLSearchParams({
+                    csrf: curCsrf,
+                    version: String(curVer),
+                    action: 'rat'
+                });
+                if (batch > 1) body.set('quantity', String(batch));
+
+                autoRoll.status = `Rolling ${fmt(autoRoll.done)} / ${fmt(autoRoll.target)}…`;
+                paintRoulette();
+
+                const res = await rawFetch(EVENT_WHEEL_URL, {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                    body: body.toString()
+                });
+                let j = null;
+                try { j = await res.json(); } catch { j = null; }
+
+                if (!j || !j.ok) {
+                    const msg = String((j && j.message) || `HTTP ${res.status}`);
+                    if (/slow|rate|limit|429/i.test(msg) || res.status === 429) {
+                        autoRoll.status = `Rate limited (${fmt(autoRoll.done)} / ${fmt(autoRoll.target)}), waiting…`;
+                        paintRoulette();
+                        await sleep(750);
+                        continue;
+                    }
+                    if (/version|csrf|stale|expired|reload|refresh/i.test(msg) && staleRetries < 3) {
+                        staleRetries++;
+                        const refreshed = await syncRouletteState(true);
+                        if (refreshed && refreshed.ok && refreshed.csrf && refreshed.state) {
+                            curCsrf = refreshed.csrf;
+                            curVer = refreshed.state.v;
+                            curRats = Number(refreshed.state.rats);
+                            price = roulette.price || price;
+                            continue;
+                        }
+                    }
+                    autoRoll.status = `Stopped at ${fmt(autoRoll.done)} / ${fmt(autoRoll.target)}: ${msg}`;
+                    say(`Auto-roll stopped: ${msg}`, 'e');
+                    break;
+                }
+
+                staleRetries = 0;
+                handleWheelPayload(j, true);
+                const rolledNow = Array.isArray(j.result) && j.result.length ? j.result.length : batch;
+                recordAutoRollWins(j.result);
+                autoRoll.done += rolledNow;
+                autoRoll.spent += rolledNow * price;
+                if (j.csrf) curCsrf = j.csrf;
+                if (j.state && j.state.v !== undefined) curVer = j.state.v;
+                if (j.state && j.state.rats !== undefined) curRats = Number(j.state.rats);
+                price = roulette.price || price;
+
+                autoRoll.status = autoRoll.done >= autoRoll.target
+                    ? `Finished ${fmt(autoRoll.done)} roll${autoRoll.done === 1 ? '' : 's'} (-${fmt(autoRoll.spent)} rats)`
+                    : `Rolling ${fmt(autoRoll.done)} / ${fmt(autoRoll.target)}…`;
+                paint();
+
+                if (autoRoll.done < autoRoll.target && !autoRoll.stopReq) {
+                    await sleep(180);
+                }
+            }
+
+            if (autoRoll.stopReq && autoRoll.done < autoRoll.target) {
+                autoRoll.status = `Stopped at ${fmt(autoRoll.done)} / ${fmt(autoRoll.target)} (-${fmt(autoRoll.spent)} rats)`;
+            }
+            if (autoRoll.done > 0) {
+                say(`Auto-roll complete: ${fmt(autoRoll.done)} rolls (-${fmt(autoRoll.spent)} rats).`, 'g');
+            }
+        } catch (e) {
+            autoRoll.status = `Error at ${fmt(autoRoll.done)}: ${e.message || String(e)}`;
+            say(`Auto-roll error: ${e.message || String(e)}`, 'e');
+        } finally {
+            autoRoll.on = false;
+            autoRoll.stopReq = false;
+            paint();
+        }
     }
 
     // Cache potion names by inv_id so manual potion clicks in the page UI can also be tracked
@@ -926,22 +1114,34 @@
         if (!remoteRl || typeof remoteRl !== 'object') return false;
         const rReset = Number(remoteRl.resetAt) || 0;
         const lReset = Number(roulette.resetAt) || 0;
+        const mergedHist = unionHistory7d(roulette.history, remoteRl.history);
         if (rReset > lReset) {
             roulette = {
                 ...DEFAULT_ROULETTE,
                 ...remoteRl,
                 itemNames: { ...DEFAULT_ROULETTE.itemNames, ...(remoteRl.itemNames || {}) },
-                daily: { ...(remoteRl.daily || {}) },
+                daily: pruneDaily7d(remoteRl.daily),
                 potionLog: Array.isArray(remoteRl.potionLog) ? remoteRl.potionLog.slice(0, 40) : [],
+                history: mergedHist,
                 resetAt: rReset,
                 updatedAt: Math.max(Date.now(), Number(remoteRl.updatedAt) || rReset)
             };
             saveRoulette(true);
             return true;
         }
-        if (rReset < lReset) return false;
+        if (rReset < lReset) {
+            if (JSON.stringify(mergedHist) !== JSON.stringify(roulette.history || [])) {
+                roulette.history = mergedHist;
+                saveRoulette(true);
+            }
+            return false;
+        }
 
         let changed = false;
+        if (JSON.stringify(mergedHist) !== JSON.stringify(roulette.history || [])) {
+            roulette.history = mergedHist;
+            changed = true;
+        }
         const maxKeys = ['totalRatsEarned', 'ratsFromPotions', 'ratsFromLevelUps', 'potionUses', 'levelUps', 'totalSpins', 'ratsSpentOnWheel', 'lspWon', 'aspWon'];
         maxKeys.forEach(k => {
             const nextVal = Math.max(Number(roulette[k]) || 0, Number(remoteRl[k]) || 0);
@@ -971,13 +1171,13 @@
                 ratsFromLevelUps: Math.max(Number(cur.ratsFromLevelUps) || 0, Number(rDay.ratsFromLevelUps) || 0),
                 spins: Math.max(Number(cur.spins) || 0, Number(rDay.spins) || 0),
                 lspWon: Math.max(Number(cur.lspWon) || 0, Number(rDay.lspWon) || 0),
-                aspWon: Math.max(Number(cur.aspWon) || 0, Number(rDay.aspWon) || 0)
+                aspWon: Math.max(Number(cur.aspWon) || 0, Number(rDay.aspWon) || 0),
+                rewards: maxNumMap(cur.rewards, rDay.rewards)
             };
         });
-        const dayKeys = Object.keys(mergedDaily).sort();
-        while (dayKeys.length > 14) delete mergedDaily[dayKeys.shift()];
-        if (JSON.stringify(mergedDaily) !== JSON.stringify(roulette.daily || {})) {
-            roulette.daily = mergedDaily;
+        const prunedDaily = pruneDaily7d(mergedDaily);
+        if (JSON.stringify(prunedDaily) !== JSON.stringify(roulette.daily || {})) {
+            roulette.daily = prunedDaily;
             changed = true;
         }
 
@@ -1050,6 +1250,7 @@
         if (rStats && typeof rStats === 'object') {
             const rReset = Number(rStats.resetAt) || 0;
             const lReset = Number(state.run.resetAt) || 0;
+            const mergedRunHist = unionHistory7d(state.run.history, rStats.history);
             if (rReset > lReset) {
                 const keepCs = state.on ? state.run.csOff : false;
                 state.run = {
@@ -1057,6 +1258,7 @@
                     ...rStats,
                     potionsByType: { ...(rStats.potionsByType || {}) },
                     killsByMonster: { ...(rStats.killsByMonster || {}) },
+                    history: mergedRunHist,
                     csOff: keepCs,
                     resetAt: rReset,
                     updatedAt: Math.max(Date.now(), Number(rStats.updatedAt) || rReset)
@@ -1064,6 +1266,10 @@
                 saveRunStats(true);
             } else if (rReset === lReset) {
                 let statsChanged = false;
+                if (JSON.stringify(mergedRunHist) !== JSON.stringify(state.run.history || [])) {
+                    state.run.history = mergedRunHist;
+                    statsChanged = true;
+                }
                 ['cleared', 'kills', 'levelUps', 'hits', 'potions', 'mana', 'heals', 'dmg', 'looted'].forEach(k => {
                     const nv = Math.max(Number(state.run[k]) || 0, Number(rStats[k]) || 0);
                     if (nv !== (Number(state.run[k]) || 0)) { state.run[k] = nv; statsChanged = true; }
@@ -1863,11 +2069,54 @@
             padding: 8px 10px;
             font-size: 12px;
         }
-        .ds-rl-actions {
+        .ds-rl-autorow {
             display: flex;
             gap: 6px;
             align-items: center;
-            flex-wrap: wrap;
+        }
+        .ds-tbl {
+            width: 100%;
+            border-collapse: collapse;
+            font-size: 11.5px;
+        }
+        .ds-tbl th {
+            text-align: right;
+            font-size: 10px;
+            font-weight: 700;
+            color: #8f93b0;
+            text-transform: uppercase;
+            padding: 3px 5px 5px;
+            border-bottom: 1px solid #232539;
+        }
+        .ds-tbl th:first-child { text-align: left; }
+        .ds-tbl td {
+            padding: 5px;
+            border-top: 1px solid #1e2030;
+            text-align: right;
+            color: #d6d9ec;
+            font-variant-numeric: tabular-nums;
+        }
+        .ds-tbl td:first-child {
+            text-align: left;
+            color: #e6e7f2;
+            max-width: 150px;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+        .ds-rl-prog {
+            height: 6px;
+            background: #232539;
+            border-radius: 999px;
+            overflow: hidden;
+            margin: 6px 0;
+        }
+        .ds-rl-prog > i {
+            display: block;
+            height: 100%;
+            width: 0%;
+            background: linear-gradient(90deg, #FFD369, #36d399);
+            transition: width .15s;
         }
         .ds-btn.accent {
             background: linear-gradient(135deg, #5562ff, #3b48ee);
@@ -2258,6 +2507,10 @@
                         <div><b data-r="sP">0</b><span>Potions</span></div>
                         <div><b data-r="sD">0</b><span>Damage</span></div>
                     </div>
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+                        <span class="ds-note" data-r="fightHistNote">Past 7d: no archived runs</span>
+                        <button type="button" class="ds-btn" id="ds-fight-reset" style="padding:4px 9px;font-size:11px;">↺ Reset</button>
+                    </div>
                     <div class="ds-log" data-r="log">Ready.</div>
                 </div>
             </div>
@@ -2292,6 +2545,10 @@
                                 <h4>Monster Activity</h4>
                                 <div class="ds-trk-list" data-r="trkMobs"></div>
                             </div>
+                            <div class="ds-trk-card">
+                                <h4>Past 7 Days Resets</h4>
+                                <div class="ds-trk-list" data-r="trkHist"></div>
+                            </div>
                             <div style="display:flex;justify-content:flex-end;">
                                 <button type="button" class="ds-btn" id="ds-trk-reset">Reset Tracker</button>
                             </div>
@@ -2306,10 +2563,20 @@
                                 </div>
                                 <button type="button" class="ds-btn" id="ds-rl-sync">↻ Sync</button>
                             </div>
-                            <div class="ds-rl-actions">
-                                <button type="button" class="ds-btn accent" id="ds-rl-roll1">🎲 Roll 1 rat</button>
-                                <button type="button" class="ds-btn accent" id="ds-rl-roll10">🎲 Roll 10 rats</button>
-                                <span class="ds-note" style="flex:1;" data-r="rlLast"></span>
+                            <div class="ds-trk-card">
+                                <h4>Auto Roll</h4>
+                                <div class="ds-rl-autorow">
+                                    <input type="number" class="ds-in" id="ds-rl-qty" min="1" step="1" inputmode="numeric" placeholder="Rolls (e.g. 1000)" style="flex:1;">
+                                    <button type="button" class="ds-btn" id="ds-rl-all" title="Fill max affordable rolls">Max</button>
+                                    <button type="button" class="ds-btn accent" id="ds-rl-auto">▶ Auto Roll</button>
+                                </div>
+                                <div class="ds-rl-prog"><i data-r="rlAutoBar"></i></div>
+                                <div class="ds-note" data-r="rlAutoStat">Enter how many rolls to run automatically.</div>
+                                <div class="ds-note" style="margin-top:3px;" data-r="rlLast"></div>
+                            </div>
+                            <div class="ds-trk-card">
+                                <h4>Reward History (Past 7 Days)</h4>
+                                <div class="ds-trk-list" style="max-height:175px;" data-r="rlRewardTbl"></div>
                             </div>
                             <div class="ds-trk-card">
                                 <h4>Daily Gain (<span data-r="rlTodayKey">—</span>)</h4>
@@ -2343,6 +2610,10 @@
                             <div class="ds-trk-card">
                                 <h4>Rats After Each Stamina Refresh</h4>
                                 <div class="ds-trk-list" data-r="rlPotLog"></div>
+                            </div>
+                            <div class="ds-trk-card">
+                                <h4>Past 7 Days Resets</h4>
+                                <div class="ds-trk-list" data-r="rlHist"></div>
                             </div>
                             <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
                                 <span class="ds-note" data-r="rlAllTotals"></span>
@@ -2915,12 +3186,14 @@
         renderLog();
     }
 
-    panel.querySelector('#ds-trk-reset').addEventListener('click', () => {
+    function handleCombatReset() {
         resetRunStats();
-        say('Tracker stats reset.');
+        say('Saved snapshot to 7-day history and reset tracker.');
         paint();
         if (isCloudConfigured()) syncCloud({ pushLocal: true });
-    });
+    }
+    panel.querySelector('#ds-trk-reset').addEventListener('click', handleCombatReset);
+    panel.querySelector('#ds-fight-reset').addEventListener('click', handleCombatReset);
 
     panel.querySelector('#ds-rl-sync').addEventListener('click', async () => {
         const btn = panel.querySelector('#ds-rl-sync');
@@ -2929,30 +3202,75 @@
         btn.disabled = false;
     });
 
-    const rollBtn1 = panel.querySelector('#ds-rl-roll1');
-    const rollBtn10 = panel.querySelector('#ds-rl-roll10');
-    async function handleRollClick(qty) {
-        rollBtn1.disabled = true;
-        rollBtn10.disabled = true;
-        try { await spinRoulette(qty); } finally { paintRoulette(); }
-    }
-    rollBtn1.addEventListener('click', () => handleRollClick(1));
-    rollBtn10.addEventListener('click', () => handleRollClick(10));
+    const rollQtyIn = panel.querySelector('#ds-rl-qty');
+    const rollAllBtn = panel.querySelector('#ds-rl-all');
+    const rollAutoBtn = panel.querySelector('#ds-rl-auto');
+    const rlSyncBtn = panel.querySelector('#ds-rl-sync');
+    const rlResetBtn = panel.querySelector('#ds-rl-reset');
+
+    rollAllBtn.addEventListener('click', async () => {
+        if (autoRoll.on) return;
+        if (roulette.lastRats === null) await syncRouletteState(true);
+        const price = roulette.price || 1;
+        const maxRolls = Math.max(0, Math.floor((roulette.lastRats || 0) / price));
+        rollQtyIn.value = maxRolls > 0 ? String(maxRolls) : '';
+        paintRoulette();
+    });
+
+    rollAutoBtn.addEventListener('click', () => {
+        if (autoRoll.on) {
+            stopAutoRoll();
+            return;
+        }
+        startAutoRoll(rollQtyIn.value);
+    });
 
     panel.querySelector('#ds-rl-reset').addEventListener('click', async () => {
+        if (autoRoll.on) return;
         const keepLv = roulette.lastKnownLevel;
         const now = Date.now();
+        const prevHist = prune7dHistory(roulette.history, now);
+        const hasData = (roulette.totalSpins || 0) > 0 || (roulette.totalRatsEarned || 0) > 0
+            || (roulette.potionUses || 0) > 0 || (roulette.levelUps || 0) > 0
+            || (roulette.lspWon || 0) > 0 || (roulette.aspWon || 0) > 0;
+        if (hasData) {
+            const rewardTotals = {};
+            Object.values(pruneDaily7d(roulette.daily)).forEach(d => {
+                Object.entries((d && d.rewards) || {}).forEach(([k, v]) => {
+                    rewardTotals[k] = (rewardTotals[k] || 0) + (Number(v) || 0);
+                });
+            });
+            prevHist.unshift({
+                id: now,
+                ts: now,
+                dateKey: getTodayKey(),
+                time: clock(),
+                rats: roulette.totalRatsEarned || 0,
+                pots: roulette.potionUses || 0,
+                lvls: roulette.levelUps || 0,
+                spins: roulette.totalSpins || 0,
+                lsp: roulette.lspWon || 0,
+                asp: roulette.aspWon || 0,
+                rewards: rewardTotals
+            });
+        }
         roulette = {
             ...DEFAULT_ROULETTE,
             lastKnownLevel: keepLv,
             itemNames: { ...DEFAULT_ROULETTE.itemNames },
             daily: {},
             potionLog: [],
+            history: prune7dHistory(prevHist, now),
             updatedAt: now,
             resetAt: now
         };
+        autoRoll.target = 0;
+        autoRoll.done = 0;
+        autoRoll.spent = 0;
+        autoRoll.status = '';
+        autoRoll.counts = {};
         saveRoulette();
-        say('Roulette tracker reset.');
+        say('Saved roulette summary to 7-day history and reset tracker.');
         paint();
         await syncRouletteState(true);
         if (isCloudConfigured()) syncCloud({ pushLocal: true });
@@ -2960,7 +3278,9 @@
 
     function paintRoulette() {
         const todayKey = getTodayKey();
-        const today = (roulette.daily && roulette.daily[todayKey]) || { ratsEarned: 0, stamPotions: 0, levelUps: 0, ratsFromPotions: 0, ratsFromLevelUps: 0, spins: 0, lspWon: 0, aspWon: 0 };
+        roulette.daily = pruneDaily7d(roulette.daily);
+        roulette.history = prune7dHistory(roulette.history);
+        const today = (roulette.daily && roulette.daily[todayKey]) || { ratsEarned: 0, stamPotions: 0, levelUps: 0, ratsFromPotions: 0, ratsFromLevelUps: 0, spins: 0, lspWon: 0, aspWon: 0, rewards: {} };
         const price = roulette.price || 1;
         const rats = roulette.lastRats;
 
@@ -2970,8 +3290,54 @@
             : 'Press Sync or open Event 14';
         R('rlLast').textContent = roulette.lastRollText ? `Last: ${roulette.lastRollText}` : '';
 
-        rollBtn1.disabled = rats !== null && rats < price;
-        rollBtn10.disabled = rats !== null && rats < price * 10;
+        if (rollQtyIn) rollQtyIn.disabled = autoRoll.on;
+        if (rollAllBtn) rollAllBtn.disabled = autoRoll.on;
+        if (rlSyncBtn) rlSyncBtn.disabled = autoRoll.on;
+        if (rlResetBtn) rlResetBtn.disabled = autoRoll.on;
+        if (rollAutoBtn) {
+            rollAutoBtn.disabled = autoRoll.on && autoRoll.stopReq;
+            rollAutoBtn.className = 'ds-btn ' + (autoRoll.on ? 'ds-warn' : 'accent');
+            rollAutoBtn.textContent = autoRoll.on ? (autoRoll.stopReq ? 'Stopping…' : '■ Stop') : '▶ Auto Roll';
+        }
+
+        const autoPct = autoRoll.target > 0 ? Math.min(100, (autoRoll.done / autoRoll.target) * 100) : 0;
+        const autoBarEl = R('rlAutoBar');
+        const autoStatEl = R('rlAutoStat');
+        const rewardTblEl = R('rlRewardTbl');
+        if (autoBarEl) autoBarEl.style.width = `${autoPct.toFixed(1)}%`;
+        if (autoStatEl) {
+            autoStatEl.textContent = autoRoll.status || 'Enter how many rolls to run automatically.';
+        }
+        if (rewardTblEl) {
+            const todayRewards = today.rewards || {};
+            const totals7d = {};
+            const addMap = m => Object.entries(m || {}).forEach(([nm, q]) => {
+                totals7d[nm] = (totals7d[nm] || 0) + (Number(q) || 0);
+            });
+            Object.values(roulette.daily || {}).forEach(d => addMap(d && d.rewards));
+            (roulette.history || []).forEach(h => addMap(h && h.rewards));
+            Object.entries(autoRoll.counts || {}).forEach(([nm, q]) => {
+                if (!totals7d[nm]) totals7d[nm] = q;
+            });
+
+            const names = Array.from(new Set([...Object.keys(autoRoll.counts || {}), ...Object.keys(todayRewards), ...Object.keys(totals7d)]));
+            names.sort((a, b) => {
+                const runDiff = (autoRoll.counts[b] || 0) - (autoRoll.counts[a] || 0);
+                return runDiff !== 0 ? runDiff : (totals7d[b] || 0) - (totals7d[a] || 0);
+            });
+
+            rewardTblEl.innerHTML = names.length
+                ? `<table class="ds-tbl"><thead><tr><th>Reward</th><th>Run</th><th>Today</th><th>7d</th></tr></thead><tbody>${
+                    names.map(nm => {
+                        const runQ = autoRoll.counts[nm] || 0;
+                        const dayQ = todayRewards[nm] || 0;
+                        const totQ = totals7d[nm] || 0;
+                        const sty = /stamina/i.test(nm) ? ' style="color:#FFD369;font-weight:700;"' : '';
+                        return `<tr><td${sty} title="${esc(nm)}">${esc(nm)}</td><td>${fmt(runQ)}</td><td>${fmt(dayQ)}</td><td><b>${fmt(totQ)}</b></td></tr>`;
+                    }).join('')
+                }</tbody></table>`
+                : '<div class="ds-note">No rewards rolled in the past 7 days yet.</div>';
+        }
 
         R('rlTodayKey').textContent = todayKey;
         R('rlDayRats').textContent = `+${fmt(today.ratsEarned || 0)}`;
@@ -3026,9 +3392,20 @@
             : '<div class="ds-note">Use a stamina potion or level up to track rats per refresh.</div>';
 
         R('rlAllTotals').textContent = `All-time: +${fmt(roulette.totalRatsEarned)} rats · ${fmt(roulette.levelUps || 0)} lv ups · ${fmt(roulette.totalSpins)} spins · ${fmt(roulette.lspWon)} LSP · ${fmt(roulette.aspWon)} ASP`;
+
+        const rlHistEl = R('rlHist');
+        if (rlHistEl) {
+            const hist = roulette.history || [];
+            rlHistEl.innerHTML = hist.length
+                ? `<table class="ds-tbl"><thead><tr><th>Reset</th><th>Spins</th><th>+Rats</th><th>LSP / ASP</th></tr></thead><tbody>${
+                    hist.map(h => `<tr><td>${esc((h.dateKey || '').slice(5))} ${esc(h.time || '')}</td><td>${fmt(h.spins || 0)}</td><td>+${fmt(h.rats || 0)}</td><td>${fmt(h.lsp || 0)} / ${fmt(h.asp || 0)}</td></tr>`).join('')
+                }</tbody></table>`
+                : '<div class="ds-note">No saved resets in past 7 days.</div>';
+        }
     }
 
     function paintTracker() {
+        state.run.history = prune7dHistory(state.run.history);
         R('tK').textContent = fmt(state.run.kills);
         R('tC').textContent = fmt(state.run.cleared);
         R('tL').textContent = fmt(state.run.looted);
@@ -3057,6 +3434,16 @@
                 return `<div class="ds-trk-row"><span>${esc(pretty(name))}</span><b>${esc(parts.join(' · '))}</b></div>`;
             }).join('')
             : '<div class="ds-note">No monsters attacked yet.</div>';
+
+        const histEl = R('trkHist');
+        if (histEl) {
+            const hist = state.run.history || [];
+            histEl.innerHTML = hist.length
+                ? `<table class="ds-tbl"><thead><tr><th>Reset</th><th>Kills/Done</th><th>Hits/Pots</th><th>Dmg</th></tr></thead><tbody>${
+                    hist.map(h => `<tr><td>${esc((h.dateKey || '').slice(5))} ${esc(h.time || '')}</td><td>${fmt(h.kills || 0)}/${fmt(h.cleared || 0)}</td><td>${fmt(h.hits || 0)}/${fmt(h.potions || 0)}</td><td><b>${short(h.dmg || 0)}</b></td></tr>`).join('')
+                }</tbody></table>`
+                : '<div class="ds-note">No saved resets in past 7 days.</div>';
+        }
     }
 
     let switchPendingTarget = null;
@@ -3222,6 +3609,17 @@
         R('sH').textContent = fmt(state.run.hits);
         R('sP').textContent = fmt(state.run.potions || 0);
         R('sD').textContent = short(state.run.dmg);
+        const fHistEl = R('fightHistNote');
+        if (fHistEl) {
+            const hist = prune7dHistory(state.run.history);
+            if (hist.length) {
+                const totK = hist.reduce((a, x) => a + (Number(x.kills) || 0), 0);
+                const totD = hist.reduce((a, x) => a + (Number(x.dmg) || 0), 0);
+                fHistEl.textContent = `Past 7d: ${hist.length} reset${hist.length === 1 ? '' : 's'} · ${fmt(totK)} kills · ${short(totD)}`;
+            } else {
+                fHistEl.textContent = 'Past 7d: no saved resets';
+            }
+        }
 
         paintCloudUi();
         paintTracker();
