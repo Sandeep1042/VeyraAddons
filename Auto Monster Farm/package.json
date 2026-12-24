@@ -1,0 +1,30 @@
+{
+  "name": "veyra-auto-monster-farm",
+  "version": "2.7.1",
+  "description": "Draggable desktop & mobile Tampermonkey userscript for DemonicScans / Veyra automating monster fights across all Gates, Olympus, Dragon Realm & Live Events with dynamic discovery, EXP-aware parallel multi-loot, and Firebase Realtime DB cross-device sync.",
+  "main": "auto-monster-farm.user.js",
+  "author": "Sandeep1042",
+  "license": "MIT",
+  "homepage": "https://github.com/Sandeep1042/VeyraAddons/tree/main/Auto%20Monster%20Farm",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sandeep1042/VeyraAddons.git",
+    "directory": "Auto Monster Farm"
+  },
+  "keywords": [
+    "veyra",
+    "demonicscans",
+    "tampermonkey",
+    "userscript",
+    "auto-farm",
+    "monster-farm",
+    "multi-loot",
+    "firebase-sync"
+  ],
+  "userscript": {
+    "entry": "auto-monster-farm.user.js",
+    "match": "https://demonicscans.org/*",
+    "updateURL": "https://raw.githubusercontent.com/Sandeep1042/VeyraAddons/main/Auto%20Monster%20Farm/auto-monster-farm.user.js",
+    "downloadURL": "https://raw.githubusercontent.com/Sandeep1042/VeyraAddons/main/Auto%20Monster%20Farm/auto-monster-farm.user.js"
+  }
+}
