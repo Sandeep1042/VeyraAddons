@@ -1,0 +1,29 @@
+{
+  "name": "veyra-event-roulette-tracker",
+  "version": "1.1.0",
+  "description": "Standalone draggable Tampermonkey userscript for DemonicScans / Veyra mini-event roulettes with dynamic event auto-discovery, pull-tier analytics drop rates, Auto-Roll, 7-day history, and Firebase Realtime DB cross-device sync.",
+  "main": "event-roulette-tracker.user.js",
+  "author": "Sandeep1042",
+  "license": "MIT",
+  "homepage": "https://github.com/Sandeep1042/VeyraAddons/tree/main/Event%20Roulette%20Tracker",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Sandeep1042/VeyraAddons.git",
+    "directory": "Event Roulette Tracker"
+  },
+  "keywords": [
+    "veyra",
+    "demonicscans",
+    "tampermonkey",
+    "userscript",
+    "roulette-tracker",
+    "auto-roll",
+    "firebase-sync"
+  ],
+  "userscript": {
+    "entry": "event-roulette-tracker.user.js",
+    "match": "https://demonicscans.org/*",
+    "updateURL": "https://raw.githubusercontent.com/Sandeep1042/VeyraAddons/main/Event%20Roulette%20Tracker/event-roulette-tracker.user.js",
+    "downloadURL": "https://raw.githubusercontent.com/Sandeep1042/VeyraAddons/main/Event%20Roulette%20Tracker/event-roulette-tracker.user.js"
+  }
+}
