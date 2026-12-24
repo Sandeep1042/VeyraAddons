@@ -1,4 +1,4 @@
-# VeyraAddons – Auto Monster Farm (`v2.7.1`)
+# VeyraAddons – Auto Monster Farm (`v2.7.2`)
 
 *(Formerly **Olympus Monster Farm** — existing settings, wave limits, stats, and Firebase sync rooms migrate automatically with zero setup.)*
 

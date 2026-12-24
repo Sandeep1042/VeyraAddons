@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         DemonicScans Auto Monster Farm
 // @namespace    https://demonicscans.org/
-// @version      2.7.1
+// @version      2.7.2
 // @description  Draggable mobile/desktop menu for automated monster farming across all Gates, Olympus, Dragon Realm & Live Events with dynamic discovery, parallel multi-loot, and Firebase sync
 // @author       Sandeep1042
 // @match        https://demonicscans.org/*
@@ -24,7 +24,7 @@
     window.__dsOlympusMonsterMenu = true;
     pageWin.__dsOlympusMonsterMenu = true;
 
-    const GAME_PAGE_RE = /\/(game_dash|active_wave|battle|gates|olympus|pvp|pets|inventory|merchant|guild|blacksmith|relics|stats|event_page|battle_pass)\.php/i;
+    const GAME_PAGE_RE = /\/(game_dash|active_wave|battle|gates|olympus|tartarus|event_colosseum|dungeon|boss|pvp|pets|inventory|merchant|guild|blacksmith|relics|stats|event_page|battle_pass)\.php/i;
     const isGamePage = Boolean(document.querySelector('.game-topbar')) || GAME_PAGE_RE.test(location.pathname);
     if (!isGamePage) return;
 
@@ -1878,25 +1878,28 @@
             min-width: 24px;
             text-align: center;
         }
-        .ds-wv-move {
+        .ds-wv-drag {
             display: inline-flex;
-            gap: 3px;
+            align-items: center;
+            justify-content: center;
+            width: 26px;
+            height: 22px;
             margin-left: 4px;
-        }
-        .ds-wv-move button {
             background: #232538;
-            color: #e6e7f2;
+            color: #9ea3c2;
             border: 1px solid #353852;
             border-radius: 5px;
-            width: 22px;
-            height: 22px;
-            padding: 0;
-            font-size: 12px;
+            font-size: 13px;
             line-height: 1;
-            cursor: pointer;
+            letter-spacing: -1px;
+            cursor: grab;
+            user-select: none;
+            -webkit-user-select: none;
+            touch-action: none;
         }
-        .ds-wv-move button:hover:not(:disabled) { background: #363956; border-color: #FFD369; }
-        .ds-wv-move button:disabled { opacity: 0.35; cursor: not-allowed; }
+        .ds-wv-drag:hover { color: #FFD369; border-color: #FFD369; background: #2c2f48; }
+        .ds-wv.ds-wv-dragging { border-color: #FFD369; background: #1d2034; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35); }
+        .ds-wv.ds-wv-dragging .ds-wv-drag { cursor: grabbing; color: #11131e; background: #FFD369; border-color: #FFD369; }
         .ds-wv-body { padding: 0 10px 10px; border-top: 1px solid #232437; }
         .ds-fill {
             display: flex;
@@ -2022,10 +2025,7 @@
                 <span class="ds-wv-rank" data-rank="${esc(w.key)}">#${idx + 1}</span>
                 <span>${esc(w.name)}${evTag}${w.subtitle ? ` <span style="color:#8f93b0;font-weight:500;">· ${esc(w.subtitle)}</span>` : ''}</span>
                 <small>${esc(wBadge)}</small>
-                <span class="ds-wv-move">
-                    <button type="button" data-move-up="${esc(w.key)}" title="Move wave up" ${idx === 0 ? 'disabled' : ''}>&uarr;</button>
-                    <button type="button" data-move-dn="${esc(w.key)}" title="Move wave down" ${idx === totalCount - 1 ? 'disabled' : ''}>&darr;</button>
-                </span>
+                <span class="ds-wv-drag" data-drag-wave="${esc(w.key)}" role="button" tabindex="0" title="Drag to reorder priority" aria-label="Drag ${esc(w.name)} priority">&#8942;&#8942;</span>
             </summary>
             <div class="ds-wv-body">
                 <div class="ds-fill">
@@ -2129,7 +2129,7 @@
                         <input type="checkbox" data-o="includeBosses">
                         <span>Include wave bosses / heralds in Targets</span>
                     </label>
-                    <div class="ds-note">Set target damage per monster (e.g. <b>50m</b>, <b>200m</b>, <b>2b</b>). Use <b>&uarr;/&darr;</b> for wave priority (#1 runs first).</div>
+                    <div class="ds-note">Set target damage per monster (e.g. <b>50m</b>, <b>200m</b>, <b>2b</b>). Drag <b>&#8942;&#8942;</b> to set wave priority (#1 runs first).</div>
                     <div id="ds-wave-list" style="display:flex;flex-direction:column;gap:8px;"></div>
                 </div>
             </div>
@@ -2339,10 +2339,6 @@
             waveListEl.appendChild(box);
             const rankEl = box.querySelector(`[data-rank="${key}"]`);
             if (rankEl) rankEl.textContent = `#${idx + 1}`;
-            const upBtn = box.querySelector(`[data-move-up="${key}"]`);
-            const dnBtn = box.querySelector(`[data-move-dn="${key}"]`);
-            if (upBtn) upBtn.disabled = idx === 0;
-            if (dnBtn) dnBtn.disabled = idx === cfg.waveOrder.length - 1;
         });
     }
 
@@ -2374,20 +2370,94 @@
         applyWaveOrderUI();
     }
 
+    function updateWaveRanksOnly() {
+        if (!waveListEl) return;
+        Array.from(waveListEl.querySelectorAll('[data-wbox]')).forEach((box, idx) => {
+            const rankEl = box.querySelector(`[data-rank="${box.dataset.wbox}"]`);
+            if (rankEl) rankEl.textContent = `#${idx + 1}`;
+        });
+    }
+
+    let waveDrag = null;
+    function finishWaveDrag() {
+        if (!waveDrag) return;
+        const { box, beforeOrder } = waveDrag;
+        waveDrag = null;
+        box.classList.remove('ds-wv-dragging');
+        document.body.style.userSelect = '';
+        const afterOrder = Array.from(waveListEl.querySelectorAll('[data-wbox]')).map(b => b.dataset.wbox);
+        const changed = afterOrder.length === beforeOrder.length && afterOrder.some((k, i) => k !== beforeOrder[i]);
+        cfg.waveOrder = normalizeWaveOrder(afterOrder);
+        applyWaveOrderUI();
+        if (changed) saveCfg();
+    }
+
     if (waveListEl) {
-        waveListEl.addEventListener('click', e => {
-            const upBtn = e.target.closest('[data-move-up]');
-            if (upBtn) {
-                e.preventDefault();
-                e.stopPropagation();
-                moveWaveOrder(upBtn.dataset.moveUp, -1);
-                return;
+        waveListEl.addEventListener('pointerdown', e => {
+            const handle = e.target.closest('[data-drag-wave]');
+            if (!handle || (e.pointerType === 'mouse' && e.button !== 0)) return;
+            const box = handle.closest('[data-wbox]');
+            if (!box) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const beforeOrder = Array.from(waveListEl.querySelectorAll('[data-wbox]')).map(b => b.dataset.wbox);
+            waveDrag = { pointerId: e.pointerId, box, beforeOrder };
+            box.classList.add('ds-wv-dragging');
+            document.body.style.userSelect = 'none';
+            try { handle.setPointerCapture?.(e.pointerId); } catch { /* ignore */ }
+        });
+
+        window.addEventListener('pointermove', e => {
+            if (!waveDrag || e.pointerId !== waveDrag.pointerId) return;
+            const dragBox = waveDrag.box;
+            const scrollContainer = panel.querySelector('.ds-body');
+            if (scrollContainer) {
+                const sRect = scrollContainer.getBoundingClientRect();
+                if (e.clientY < sRect.top + 28) scrollContainer.scrollTop -= 12;
+                else if (e.clientY > sRect.bottom - 28) scrollContainer.scrollTop += 12;
             }
-            const dnBtn = e.target.closest('[data-move-dn]');
-            if (dnBtn) {
+            const siblings = Array.from(waveListEl.querySelectorAll('[data-wbox]')).filter(b => b !== dragBox);
+            let insertBeforeEl = null;
+            for (const sib of siblings) {
+                const r = sib.getBoundingClientRect();
+                if (e.clientY < r.top + r.height / 2) {
+                    insertBeforeEl = sib;
+                    break;
+                }
+            }
+            if (insertBeforeEl) {
+                if (dragBox.nextElementSibling !== insertBeforeEl) {
+                    waveListEl.insertBefore(dragBox, insertBeforeEl);
+                    updateWaveRanksOnly();
+                }
+            } else if (waveListEl.lastElementChild !== dragBox) {
+                waveListEl.appendChild(dragBox);
+                updateWaveRanksOnly();
+            }
+        });
+
+        window.addEventListener('pointerup', e => {
+            if (waveDrag && e.pointerId === waveDrag.pointerId) finishWaveDrag();
+        });
+        window.addEventListener('pointercancel', e => {
+            if (waveDrag && e.pointerId === waveDrag.pointerId) finishWaveDrag();
+        });
+
+        waveListEl.addEventListener('keydown', e => {
+            const handle = e.target.closest('[data-drag-wave]');
+            if (!handle) return;
+            if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                e.preventDefault();
+                moveWaveOrder(handle.dataset.dragWave, e.key === 'ArrowUp' ? -1 : 1);
+                const refocused = waveListEl.querySelector(`[data-drag-wave="${handle.dataset.dragWave}"]`);
+                if (refocused) refocused.focus();
+            }
+        });
+
+        waveListEl.addEventListener('click', e => {
+            if (e.target.closest('[data-drag-wave]')) {
                 e.preventDefault();
                 e.stopPropagation();
-                moveWaveOrder(dnBtn.dataset.moveDn, 1);
                 return;
             }
             const wCb = e.target.closest('[data-w]');
@@ -3156,7 +3226,21 @@
         };
     }
 
+    function sanitizePosState(raw) {
+        const edgeX = raw && raw.edgeX === 'left' ? 'left' : 'right';
+        const edgeY = raw && raw.edgeY === 'top' ? 'top' : 'bottom';
+        const ox = Number(raw && raw.offsetX);
+        const oy = Number(raw && raw.offsetY);
+        return {
+            edgeX,
+            offsetX: Number.isFinite(ox) && ox >= 0 ? ox : DEFAULT_POS.offsetX,
+            edgeY,
+            offsetY: Number.isFinite(oy) && oy >= 0 ? oy : DEFAULT_POS.offsetY
+        };
+    }
+
     function applySavedPosition() {
+        posState = sanitizePosState(posState);
         const vp = getViewportSize();
         const rect = fab.getBoundingClientRect();
         const btnW = rect.width || 46;
